@@ -1,7 +1,7 @@
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Error {
-    UnexpectedEof,
-    InvalidType(u8),
-    InvalidFormat,
-    Overflow,
+pub enum Resp3Error {
+    /// The buffer doesn't contain a full frame yet.
+    Incomplete,
+    /// The bytes are present but violate the RESP3 spec.
+    InvalidProtocol(&'static str),
 }
