@@ -12,7 +12,10 @@ pub enum Value<'a> {
     Double(f64),
     BigNumber(&'a [u8]),
     BulkError(&'a [u8]),
-    VerbatimString { encoding: &'a [u8; 3], data: &'a [u8] },
+    VerbatimString {
+        encoding: &'a [u8; 3],
+        data: &'a [u8],
+    },
 }
 
 /// Returns the bytes before the first `\r\n`, or `Incomplete` if not found.
@@ -33,8 +36,8 @@ fn parse_int(src: &[u8]) -> Result<i64, Resp3Error> {
 
 /// Parses a non-negative length from ASCII bytes.
 fn parse_len(src: &[u8]) -> Result<usize, Resp3Error> {
-    let s = core::str::from_utf8(src)
-        .map_err(|_| Resp3Error::InvalidProtocol("non-UTF8 in length"))?;
+    let s =
+        core::str::from_utf8(src).map_err(|_| Resp3Error::InvalidProtocol("non-UTF8 in length"))?;
     s.parse::<usize>()
         .map_err(|_| Resp3Error::InvalidProtocol("invalid length"))
 }
@@ -86,7 +89,8 @@ impl<'a> Value<'a> {
                 let line = find_line(&src[1..])?;
                 let s = core::str::from_utf8(line)
                     .map_err(|_| Resp3Error::InvalidProtocol("non-UTF8 in double"))?;
-                let v = s.parse::<f64>()
+                let v = s
+                    .parse::<f64>()
                     .map_err(|_| Resp3Error::InvalidProtocol("invalid double"))?;
                 Ok((Value::Double(v), line.len() + 3))
             }
@@ -136,12 +140,20 @@ impl<'a> Value<'a> {
                     return Err(Resp3Error::InvalidProtocol("verbatim string too short"));
                 }
                 if data[3] != b':' {
-                    return Err(Resp3Error::InvalidProtocol("missing ':' in verbatim string"));
+                    return Err(Resp3Error::InvalidProtocol(
+                        "missing ':' in verbatim string",
+                    ));
                 }
                 let encoding: &[u8; 3] = data[0..3]
                     .try_into()
                     .map_err(|_| Resp3Error::InvalidProtocol("bad encoding in verbatim string"))?;
-                Ok((Value::VerbatimString { encoding, data: &data[4..] }, consumed))
+                Ok((
+                    Value::VerbatimString {
+                        encoding,
+                        data: &data[4..],
+                    },
+                    consumed,
+                ))
             }
             _ => Err(Resp3Error::InvalidProtocol("unknown type byte")),
         }
@@ -227,7 +239,10 @@ mod tests {
         let (frame, n) = Value::decode(b"=9\r\ntxt:Hello\r\n").unwrap();
         assert_eq!(
             frame,
-            Value::VerbatimString { encoding: b"txt", data: b"Hello" }
+            Value::VerbatimString {
+                encoding: b"txt",
+                data: b"Hello"
+            }
         );
         assert_eq!(n, 15);
     }
@@ -241,8 +256,12 @@ mod tests {
 
     #[test]
     fn test_big_number() {
-        let (frame, n) = Value::decode(b"(3492890328409238509324850943850943825024385\r\n").unwrap();
-        assert_eq!(frame, Value::BigNumber(b"3492890328409238509324850943850943825024385"));
+        let (frame, n) =
+            Value::decode(b"(3492890328409238509324850943850943825024385\r\n").unwrap();
+        assert_eq!(
+            frame,
+            Value::BigNumber(b"3492890328409238509324850943850943825024385")
+        );
         assert_eq!(n, 46);
     }
 }
