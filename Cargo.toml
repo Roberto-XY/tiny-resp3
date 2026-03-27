@@ -1,0 +1,13 @@
+[package]
+name = "tiny-resp3"
+version = "0.1.0"
+edition = "2024"
+description = "A tiny no_std RESP3 protocol implementation"
+license = "MIT"
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+
+[dependencies]
