@@ -12,6 +12,9 @@ libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 tiny-resp3 = { path = "..", features = ["std"] }
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "decode"
 path = "fuzz_targets/decode.rs"
@@ -27,5 +30,17 @@ doc = false
 [[bin]]
 name = "tree"
 path = "fuzz_targets/tree.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "arena"
+path = "fuzz_targets/arena.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "tree_roundtrip"
+path = "fuzz_targets/tree_roundtrip.rs"
 test = false
 doc = false
