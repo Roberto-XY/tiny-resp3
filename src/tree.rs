@@ -476,4 +476,124 @@ mod tests {
         let (tree, _) = decode_tree(src, &mut bump, 8).unwrap();
         assert!(matches!(tree, Tree::Leaf(Value::Integer(99))));
     }
+
+    // --- RESP3 Spec Examples (Tree) ---
+
+    #[test]
+    fn test_spec_tree_nested_array() {
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let input = b"*2\r\n*3\r\n:1\r\n$5\r\nhello\r\n:2\r\n#f\r\n";
+        let (tree, consumed) = decode_tree(input, &mut bump, 8).unwrap();
+        assert_eq!(consumed, input.len());
+        let Tree::Array(outer) = tree else {
+            panic!("Expected array")
+        };
+        assert_eq!(outer.len(), 2);
+        let Tree::Array(inner) = &outer[0] else {
+            panic!("Expected inner array")
+        };
+        assert_eq!(inner.len(), 3);
+        assert!(matches!(inner[0], Tree::Leaf(Value::Integer(1))));
+        assert!(matches!(inner[1], Tree::Leaf(Value::BulkString(b"hello"))));
+        assert!(matches!(inner[2], Tree::Leaf(Value::Integer(2))));
+        assert!(matches!(outer[1], Tree::Leaf(Value::Boolean(false))));
+    }
+
+    #[test]
+    fn test_spec_tree_map() {
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let input = b"%2\r\n+first\r\n:1\r\n+second\r\n:2\r\n";
+        let (tree, consumed) = decode_tree(input, &mut bump, 8).unwrap();
+        assert_eq!(consumed, input.len());
+        let Tree::Map(pairs) = tree else {
+            panic!("Expected map")
+        };
+        assert_eq!(pairs.len(), 2);
+        assert!(matches!(
+            pairs[0].0,
+            Tree::Leaf(Value::SimpleString(b"first"))
+        ));
+        assert!(matches!(pairs[0].1, Tree::Leaf(Value::Integer(1))));
+    }
+
+    #[test]
+    fn test_spec_tree_set() {
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let input = b"~5\r\n+orange\r\n+apple\r\n#t\r\n:100\r\n:999\r\n";
+        let (tree, consumed) = decode_tree(input, &mut bump, 8).unwrap();
+        assert_eq!(consumed, input.len());
+        let Tree::Set(elems) = tree else {
+            panic!("Expected set")
+        };
+        assert_eq!(elems.len(), 5);
+        assert!(matches!(elems[0], Tree::Leaf(Value::SimpleString(b"orange"))));
+        assert!(matches!(elems[2], Tree::Leaf(Value::Boolean(true))));
+    }
+
+    #[test]
+    fn test_spec_tree_attribute() {
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let input = b"|1\r\n+key-popularity\r\n%2\r\n$1\r\na\r\n,0.1923\r\n$1\r\nb\r\n,0.0012\r\n*2\r\n:2039123\r\n:9543892\r\n";
+        let (tree, consumed) = decode_tree(input, &mut bump, 8).unwrap();
+        assert_eq!(consumed, input.len());
+        let Tree::Attribute { attribs, inner } = tree else {
+            panic!("Expected attribute")
+        };
+        assert_eq!(attribs.len(), 1);
+        let Tree::Map(pop_map) = &attribs[0].1 else {
+            panic!("Expected map in attribute")
+        };
+        assert_eq!(pop_map.len(), 2);
+        let Tree::Array(data) = *inner else {
+            panic!("Expected array inner")
+        };
+        assert_eq!(data.len(), 2);
+    }
+
+    #[test]
+    fn test_spec_tree_push() {
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let input = b">4\r\n+pubsub\r\n+message\r\n+somechannel\r\n+this is the message\r\n";
+        let (tree, consumed) = decode_tree(input, &mut bump, 8).unwrap();
+        assert_eq!(consumed, input.len());
+        let Tree::Push(elems) = tree else {
+            panic!("Expected push")
+        };
+        assert_eq!(elems.len(), 4);
+        assert!(matches!(elems[0], Tree::Leaf(Value::SimpleString(b"pubsub"))));
+    }
+
+    #[test]
+    fn test_spec_tree_blob_error() {
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let input = b"!21\r\nSYNTAX invalid syntax\r\n";
+        let (tree, consumed) = decode_tree(input, &mut bump, 8).unwrap();
+        assert_eq!(consumed, input.len());
+        assert!(matches!(
+            tree,
+            Tree::Leaf(Value::BulkError(b"SYNTAX invalid syntax"))
+        ));
+    }
+
+    #[test]
+    fn test_spec_tree_verbatim_string() {
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let input = b"=15\r\ntxt:Some string\r\n";
+        let (tree, consumed) = decode_tree(input, &mut bump, 8).unwrap();
+        assert_eq!(consumed, input.len());
+        assert!(matches!(
+            tree,
+            Tree::Leaf(Value::VerbatimString {
+                encoding: b"txt",
+                data: b"Some string"
+            })
+        ));
+    }
 }
