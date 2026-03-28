@@ -20,7 +20,7 @@ fn write_u64<W: Write>(mut n: u64, w: &mut W) -> Result<(), W::Error> {
             n /= 10;
         }
     }
-    w.write_all(&buf[pos..])    
+    w.write_all(&buf[pos..])
 }
 
 /// Writes an i64 as decimal ASCII into a stack buffer and calls write_all.

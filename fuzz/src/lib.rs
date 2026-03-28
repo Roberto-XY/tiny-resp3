@@ -83,7 +83,10 @@ pub enum OwnedValue {
     Double(OwnedDouble),
     BigNumber(OwnedBigNumber),
     BulkError(Vec<u8>),
-    VerbatimString { encoding: [u8; 3], data: Vec<u8> },
+    VerbatimString {
+        encoding: [u8; 3],
+        data: Vec<u8>,
+    },
     ZeroLenBulkString,
     StreamedString,
     Chunk(Vec<u8>),

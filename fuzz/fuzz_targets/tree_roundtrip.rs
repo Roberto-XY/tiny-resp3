@@ -29,7 +29,9 @@ fn tree_to_owned(tree: &Tree<'_, '_>) -> OwnedValue {
                     OwnedValue::Double(tiny_resp3_fuzz::OwnedDouble::Whole(*d as i32))
                 }
             }
-            tiny_resp3::types::Value::BigNumber(n) => OwnedValue::BigNumber(tiny_resp3_fuzz::OwnedBigNumber(n.to_vec())),
+            tiny_resp3::types::Value::BigNumber(n) => {
+                OwnedValue::BigNumber(tiny_resp3_fuzz::OwnedBigNumber(n.to_vec()))
+            }
             tiny_resp3::types::Value::BulkError(d) => OwnedValue::BulkError(d.to_vec()),
             tiny_resp3::types::Value::VerbatimString { encoding, data } => {
                 OwnedValue::VerbatimString {
@@ -45,24 +47,22 @@ fn tree_to_owned(tree: &Tree<'_, '_>) -> OwnedValue {
             tiny_resp3::types::Value::StreamedSet => OwnedValue::StreamedSet,
             _ => unreachable!("Value::decode should not return other variants in this context"),
         },
-        Tree::Array(children) => {
-            OwnedValue::Array(children.iter().map(tree_to_owned).collect())
-        }
-        Tree::Set(children) => {
-            OwnedValue::Set(children.iter().map(tree_to_owned).collect())
-        }
-        Tree::Push(children) => {
-            OwnedValue::Push(children.iter().map(tree_to_owned).collect())
-        }
-        Tree::Map(pairs) => {
-            OwnedValue::Map(pairs.iter().map(|(k, v)| (tree_to_owned(k), tree_to_owned(v))).collect())
-        }
-        Tree::Attribute { attribs, inner } => {
-            OwnedValue::Attribute {
-                attribs: attribs.iter().map(|(k, v)| (tree_to_owned(k), tree_to_owned(v))).collect(),
-                inner: Box::new(tree_to_owned(inner)),
-            }
-        }
+        Tree::Array(children) => OwnedValue::Array(children.iter().map(tree_to_owned).collect()),
+        Tree::Set(children) => OwnedValue::Set(children.iter().map(tree_to_owned).collect()),
+        Tree::Push(children) => OwnedValue::Push(children.iter().map(tree_to_owned).collect()),
+        Tree::Map(pairs) => OwnedValue::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| (tree_to_owned(k), tree_to_owned(v)))
+                .collect(),
+        ),
+        Tree::Attribute { attribs, inner } => OwnedValue::Attribute {
+            attribs: attribs
+                .iter()
+                .map(|(k, v)| (tree_to_owned(k), tree_to_owned(v)))
+                .collect(),
+            inner: Box::new(tree_to_owned(inner)),
+        },
     }
 }
 
@@ -77,15 +77,19 @@ fuzz_target!(|owned: OwnedValue| {
     // We use a large enough arena and depth limit for the generated OwnedValue
     let mut backing = vec![0u8; 65536];
     let mut bump = BumpArena::new(&mut backing);
-    
+
     match decode_tree(&bytes, &mut bump, 32) {
         Ok((tree, consumed)) => {
-            assert_eq!(consumed, bytes.len(), "decode_tree did not consume all bytes");
-            
+            assert_eq!(
+                consumed,
+                bytes.len(),
+                "decode_tree did not consume all bytes"
+            );
+
             // Convert back to OwnedValue and re-encode to verify semantic equivalence
             let roundtripped_owned = tree_to_owned(&tree);
             let roundtripped_bytes = roundtripped_owned.to_bytes();
-            
+
             assert_eq!(
                 roundtripped_bytes, bytes,
                 "Tree roundtrip mismatch\noriginal:   {bytes:?}\nroundtrip: {roundtripped_bytes:?}"

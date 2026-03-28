@@ -148,7 +148,10 @@ mod tests {
     fn test_arena_full() {
         let mut backing = [0u8; 4];
         let mut arena = BumpArena::new(&mut backing);
-        assert_eq!(arena.alloc_slice_uninit::<u8>(5).unwrap_err(), Resp3Error::ArenaFull);
+        assert_eq!(
+            arena.alloc_slice_uninit::<u8>(5).unwrap_err(),
+            Resp3Error::ArenaFull
+        );
     }
 
     #[test]
@@ -167,7 +170,10 @@ mod tests {
         {
             let mut arena = BumpArena::new(&mut backing);
             arena.alloc_slice_uninit::<u8>(8).unwrap();
-            assert_eq!(arena.alloc_slice_uninit::<u8>(1).unwrap_err(), Resp3Error::ArenaFull);
+            assert_eq!(
+                arena.alloc_slice_uninit::<u8>(1).unwrap_err(),
+                Resp3Error::ArenaFull
+            );
         } // arena and all allocations drop here; backing is free
         // After recreating, the full buffer is available again
         let mut arena = BumpArena::new(&mut backing);

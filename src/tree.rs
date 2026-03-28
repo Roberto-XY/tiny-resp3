@@ -83,8 +83,7 @@ fn decode_tree_inner<'src, 'bump>(
             }
             let attribs = decode_pairs(src, bump, depth, max_depth, &mut consumed, len)?;
             // The attribute is always followed by the actual reply value.
-            let (inner_tree, ni) =
-                decode_tree_inner(&src[consumed..], bump, depth + 1, max_depth)?;
+            let (inner_tree, ni) = decode_tree_inner(&src[consumed..], bump, depth + 1, max_depth)?;
             consumed += ni;
             let inner_slot = bump.alloc_one::<Tree<'src, 'bump>>()?;
             inner_slot.write(inner_tree);
@@ -178,7 +177,9 @@ mod tests {
         let src = b"*3\r\n:1\r\n:2\r\n:3\r\n";
         let (tree, consumed) = decode_tree(src, &mut bump, 8).unwrap();
         assert_eq!(consumed, src.len());
-        let Tree::Array(children) = tree else { panic!("expected Array") };
+        let Tree::Array(children) = tree else {
+            panic!("expected Array")
+        };
         assert_eq!(children.len(), 3);
         assert!(matches!(children[0], Tree::Leaf(Value::Integer(1))));
         assert!(matches!(children[1], Tree::Leaf(Value::Integer(2))));
@@ -193,9 +194,13 @@ mod tests {
         let src = b"*2\r\n*2\r\n:1\r\n:2\r\n:3\r\n";
         let (tree, consumed) = decode_tree(src, &mut bump, 8).unwrap();
         assert_eq!(consumed, src.len());
-        let Tree::Array(outer) = tree else { panic!("expected outer Array") };
+        let Tree::Array(outer) = tree else {
+            panic!("expected outer Array")
+        };
         assert_eq!(outer.len(), 2);
-        let Tree::Array(inner) = &outer[0] else { panic!("expected inner Array") };
+        let Tree::Array(inner) = &outer[0] else {
+            panic!("expected inner Array")
+        };
         assert_eq!(inner.len(), 2);
         assert!(matches!(inner[0], Tree::Leaf(Value::Integer(1))));
         assert!(matches!(inner[1], Tree::Leaf(Value::Integer(2))));
@@ -210,11 +215,19 @@ mod tests {
         let src = b"%2\r\n+key1\r\n:1\r\n+key2\r\n:2\r\n";
         let (tree, consumed) = decode_tree(src, &mut bump, 8).unwrap();
         assert_eq!(consumed, src.len());
-        let Tree::Map(pairs) = tree else { panic!("expected Map") };
+        let Tree::Map(pairs) = tree else {
+            panic!("expected Map")
+        };
         assert_eq!(pairs.len(), 2);
-        assert!(matches!(pairs[0].0, Tree::Leaf(Value::SimpleString(b"key1"))));
+        assert!(matches!(
+            pairs[0].0,
+            Tree::Leaf(Value::SimpleString(b"key1"))
+        ));
         assert!(matches!(pairs[0].1, Tree::Leaf(Value::Integer(1))));
-        assert!(matches!(pairs[1].0, Tree::Leaf(Value::SimpleString(b"key2"))));
+        assert!(matches!(
+            pairs[1].0,
+            Tree::Leaf(Value::SimpleString(b"key2"))
+        ));
         assert!(matches!(pairs[1].1, Tree::Leaf(Value::Integer(2))));
     }
 
@@ -225,7 +238,9 @@ mod tests {
         let src = b"~3\r\n:1\r\n:2\r\n:3\r\n";
         let (tree, consumed) = decode_tree(src, &mut bump, 8).unwrap();
         assert_eq!(consumed, src.len());
-        let Tree::Set(elems) = tree else { panic!("expected Set") };
+        let Tree::Set(elems) = tree else {
+            panic!("expected Set")
+        };
         assert_eq!(elems.len(), 3);
     }
 
@@ -236,7 +251,9 @@ mod tests {
         let src = b">3\r\n+subscribe\r\n+channel\r\n:1\r\n";
         let (tree, consumed) = decode_tree(src, &mut bump, 8).unwrap();
         assert_eq!(consumed, src.len());
-        let Tree::Push(elems) = tree else { panic!("expected Push") };
+        let Tree::Push(elems) = tree else {
+            panic!("expected Push")
+        };
         assert_eq!(elems.len(), 3);
     }
 
@@ -248,11 +265,19 @@ mod tests {
         let src = b"|1\r\n+ttl\r\n:100\r\n+payload\r\n";
         let (tree, consumed) = decode_tree(src, &mut bump, 8).unwrap();
         assert_eq!(consumed, src.len());
-        let Tree::Attribute { attribs, inner } = tree else { panic!("expected Attribute") };
+        let Tree::Attribute { attribs, inner } = tree else {
+            panic!("expected Attribute")
+        };
         assert_eq!(attribs.len(), 1);
-        assert!(matches!(attribs[0].0, Tree::Leaf(Value::SimpleString(b"ttl"))));
+        assert!(matches!(
+            attribs[0].0,
+            Tree::Leaf(Value::SimpleString(b"ttl"))
+        ));
         assert!(matches!(attribs[0].1, Tree::Leaf(Value::Integer(100))));
-        assert!(matches!(*inner, Tree::Leaf(Value::SimpleString(b"payload"))));
+        assert!(matches!(
+            *inner,
+            Tree::Leaf(Value::SimpleString(b"payload"))
+        ));
     }
 
     #[test]
@@ -291,7 +316,9 @@ mod tests {
         let mut backing = [0u8; 4096];
         let mut bump = BumpArena::new(&mut backing);
         let (tree, _) = decode_tree(src, &mut bump, 8).unwrap();
-        let Tree::Leaf(Value::BulkString(data)) = tree else { panic!("expected BulkString") };
+        let Tree::Leaf(Value::BulkString(data)) = tree else {
+            panic!("expected BulkString")
+        };
         // The data slice must point into the original src buffer
         let src_start = src.as_ptr() as usize;
         let src_end = src_start + src.len();
@@ -318,15 +345,16 @@ mod tests {
     }
 
     #[test]
-    fn test_arena_reuse_after_reset() {
+    fn test_arena_reuse_via_drop() {
         let mut backing = [0u8; 4096];
-        let mut bump = BumpArena::new(&mut backing);
         {
+            let mut bump = BumpArena::new(&mut backing);
             let src = b"*2\r\n:1\r\n:2\r\n";
             let (_tree, _) = decode_tree(src, &mut bump, 8).unwrap();
-        }
-        bump.reset();
-        // After reset the arena can decode again
+        } // `_tree` and `bump` drop here, releasing the borrow on `backing`
+
+        // After drop the backing is free to be used by a new arena
+        let mut bump = BumpArena::new(&mut backing);
         let src = b":99\r\n";
         let (tree, _) = decode_tree(src, &mut bump, 8).unwrap();
         assert!(matches!(tree, Tree::Leaf(Value::Integer(99))));
