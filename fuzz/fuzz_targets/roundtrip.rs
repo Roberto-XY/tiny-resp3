@@ -300,8 +300,7 @@ fuzz_target!(|owned: OwnedValue| {
         bytes.len()
     );
     assert_eq!(
-        re_encoded,
-        bytes,
+        re_encoded, bytes,
         "roundtrip mismatch\noriginal:   {bytes:?}\nre-encoded: {re_encoded:?}"
     );
 });

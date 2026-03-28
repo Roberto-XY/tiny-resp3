@@ -17,15 +17,30 @@ pub enum Value<'a> {
         data: &'a [u8],
     },
     /// Ordered sequence of `len` elements. `data` points at the first element.
-    Array { data: &'a [u8], len: usize },
+    Array {
+        data: &'a [u8],
+        len: usize,
+    },
     /// `len` key-value pairs (2×`len` total elements). `data` points at the first key.
-    Map { data: &'a [u8], len: usize },
+    Map {
+        data: &'a [u8],
+        len: usize,
+    },
     /// Unordered set of `len` elements. `data` points at the first element.
-    Set { data: &'a [u8], len: usize },
+    Set {
+        data: &'a [u8],
+        len: usize,
+    },
     /// Auxiliary map of `len` pairs preceding another reply. `data` points at the first key.
-    Attribute { data: &'a [u8], len: usize },
+    Attribute {
+        data: &'a [u8],
+        len: usize,
+    },
     /// Out-of-band push message with `len` elements. `data` points at the first element.
-    Push { data: &'a [u8], len: usize },
+    Push {
+        data: &'a [u8],
+        len: usize,
+    },
     /// Streamed bulk string header: `$?\r\n`
     StreamedString,
     /// One chunk of a streamed string: `;<len>\r\n<bytes>\r\n`
@@ -95,10 +110,14 @@ fn validate_double_bytes(s: &str) -> Result<(), Resp3Error> {
         return Ok(());
     }
     if s.bytes().any(|b| b == b'e' || b == b'E') {
-        return Err(Resp3Error::InvalidProtocol("exponential notation not allowed in double"));
+        return Err(Resp3Error::InvalidProtocol(
+            "exponential notation not allowed in double",
+        ));
     }
     if s.starts_with('.') || s.starts_with("-.") {
-        return Err(Resp3Error::InvalidProtocol("double must not start with '.'"));
+        return Err(Resp3Error::InvalidProtocol(
+            "double must not start with '.'",
+        ));
     }
     Ok(())
 }
@@ -233,7 +252,13 @@ impl<'a> Value<'a> {
                     return Ok((Value::Null, 5));
                 }
                 let (len, consumed) = parse_aggregate_header(src)?;
-                Ok((Value::Array { data: &src[consumed..], len }, consumed))
+                Ok((
+                    Value::Array {
+                        data: &src[consumed..],
+                        len,
+                    },
+                    consumed,
+                ))
             }
             // Map: %<len>\r\n<key><value>...  (2×len elements)
             b'%' => {
@@ -242,7 +267,13 @@ impl<'a> Value<'a> {
                     return Ok((Value::StreamedMap, 4));
                 }
                 let (len, consumed) = parse_aggregate_header(src)?;
-                Ok((Value::Map { data: &src[consumed..], len }, consumed))
+                Ok((
+                    Value::Map {
+                        data: &src[consumed..],
+                        len,
+                    },
+                    consumed,
+                ))
             }
             // Set: ~<len>\r\n<elements...>
             b'~' => {
@@ -251,17 +282,35 @@ impl<'a> Value<'a> {
                     return Ok((Value::StreamedSet, 4));
                 }
                 let (len, consumed) = parse_aggregate_header(src)?;
-                Ok((Value::Set { data: &src[consumed..], len }, consumed))
+                Ok((
+                    Value::Set {
+                        data: &src[consumed..],
+                        len,
+                    },
+                    consumed,
+                ))
             }
             // Attribute: |<len>\r\n<key><value>...  (2×len elements)
             b'|' => {
                 let (len, consumed) = parse_aggregate_header(src)?;
-                Ok((Value::Attribute { data: &src[consumed..], len }, consumed))
+                Ok((
+                    Value::Attribute {
+                        data: &src[consumed..],
+                        len,
+                    },
+                    consumed,
+                ))
             }
             // Push: ><len>\r\n<elements...>
             b'>' => {
                 let (len, consumed) = parse_aggregate_header(src)?;
-                Ok((Value::Push { data: &src[consumed..], len }, consumed))
+                Ok((
+                    Value::Push {
+                        data: &src[consumed..],
+                        len,
+                    },
+                    consumed,
+                ))
             }
             _ => Err(Resp3Error::InvalidProtocol("unknown type byte")),
         }
@@ -283,7 +332,10 @@ impl<'a> AggregateIter<'a> {
     ///
     /// For `Map` and `Attribute` pass `2 * len` as `count` to iterate all key-value pairs.
     pub fn new(data: &'a [u8], count: usize) -> Self {
-        Self { buf: data, remaining: count }
+        Self {
+            buf: data,
+            remaining: count,
+        }
     }
 }
 
@@ -473,13 +525,21 @@ mod tests {
         let input = b"*2\r\n*2\r\n:1\r\n:2\r\n:3\r\n";
         let (outer, outer_consumed) = Value::decode(input).unwrap();
         assert_eq!(outer_consumed, 4);
-        let Value::Array { data: outer_data, len: 2 } = outer else {
+        let Value::Array {
+            data: outer_data,
+            len: 2,
+        } = outer
+        else {
             panic!("expected outer Array");
         };
 
         // Decode first outer element (inner array header).
         let (inner, inner_header_consumed) = Value::decode(outer_data).unwrap();
-        let Value::Array { data: inner_data, len: 2 } = inner else {
+        let Value::Array {
+            data: inner_data,
+            len: 2,
+        } = inner
+        else {
             panic!("expected inner Array");
         };
         assert_eq!(inner_header_consumed, 4);
@@ -569,12 +629,18 @@ mod tests {
 
     #[test]
     fn test_double_inf() {
-        assert_eq!(Value::decode(b",inf\r\n"), Ok((Value::Double(f64::INFINITY), 6)));
+        assert_eq!(
+            Value::decode(b",inf\r\n"),
+            Ok((Value::Double(f64::INFINITY), 6))
+        );
     }
 
     #[test]
     fn test_double_neg_inf() {
-        assert_eq!(Value::decode(b",-inf\r\n"), Ok((Value::Double(f64::NEG_INFINITY), 7)));
+        assert_eq!(
+            Value::decode(b",-inf\r\n"),
+            Ok((Value::Double(f64::NEG_INFINITY), 7))
+        );
     }
 
     // --- RESP2 null compatibility ---

@@ -12,7 +12,11 @@ fn write_i64<W: Write>(n: i64, w: &mut W) -> Result<(), W::Error> {
     let mut buf = [0u8; 20];
     let mut pos = 20usize;
     let negative = n < 0;
-    let mut val = if negative { -(n as i128) as u64 } else { n as u64 };
+    let mut val = if negative {
+        -(n as i128) as u64
+    } else {
+        n as u64
+    };
     if val == 0 {
         pos -= 1;
         buf[pos] = b'0';
@@ -179,7 +183,10 @@ mod tests {
     }
     impl Buf {
         fn new() -> Self {
-            Self { data: [0; 256], len: 0 }
+            Self {
+                data: [0; 256],
+                len: 0,
+            }
         }
         fn as_bytes(&self) -> &[u8] {
             &self.data[..self.len]
@@ -277,7 +284,10 @@ mod tests {
     // Aggregate headers (only header roundtrips since data field is not encoded)
     #[test]
     fn encode_array_header() {
-        let value = Value::Array { data: b":1\r\n", len: 1 };
+        let value = Value::Array {
+            data: b":1\r\n",
+            len: 1,
+        };
         let mut buf = Buf::new();
         encode(&value, &mut buf).unwrap();
         assert_eq!(buf.as_bytes(), b"*1\r\n");
