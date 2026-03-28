@@ -200,4 +200,37 @@ mod tests {
             Resp3Error::ArenaFull
         );
     }
+
+    // --- Gap 3: elem_size × len multiplication overflow ---
+
+    #[test]
+    fn test_elem_size_mul_overflow_returns_arena_full() {
+        // u8 with usize::MAX hits the bounds check (1 * usize::MAX doesn't overflow),
+        // not the checked_mul path. Use u64 (elem_size=8): 8 * usize::MAX overflows
+        // usize, so checked_mul returns None → ArenaFull via the overflow guard.
+        let mut backing = [0u8; 64];
+        let mut arena = BumpArena::new(&mut backing);
+        assert_eq!(
+            arena.alloc_slice_uninit::<u64>(usize::MAX).unwrap_err(),
+            Resp3Error::ArenaFull
+        );
+    }
+
+    // --- Gap 4: used() accurately reflects alignment padding ---
+
+    #[test]
+    fn test_used_reflects_alignment_padding() {
+        let mut backing = [0u8; 64];
+        let mut arena = BumpArena::new(&mut backing);
+        // After a single u8 the offset is 1.
+        let _ = arena.alloc_slice_uninit::<u8>(1).unwrap();
+        assert_eq!(arena.used(), 1);
+        // A u32 allocation must align to 4 bytes: offset jumps from 1 → 4, then
+        // advances by 4 more to 8.
+        let _ = arena.alloc_slice_uninit::<u32>(1).unwrap();
+        assert_eq!(arena.used(), 8);
+        // A second u8 sits at offset 8 (already aligned), advancing to 9.
+        let _ = arena.alloc_slice_uninit::<u8>(1).unwrap();
+        assert_eq!(arena.used(), 9);
+    }
 }

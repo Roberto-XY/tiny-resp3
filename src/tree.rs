@@ -344,6 +344,123 @@ mod tests {
         assert_eq!(err, Resp3Error::Incomplete);
     }
 
+    // --- Gap 1: Attribute with aggregate inner values ---
+
+    #[test]
+    fn test_attribute_with_array_inner() {
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        // |1\r\n  +meta\r\n  :42\r\n  *2\r\n  :1\r\n  :2\r\n
+        let src = b"|1\r\n+meta\r\n:42\r\n*2\r\n:1\r\n:2\r\n";
+        let (tree, consumed) = decode_tree(src, &mut bump, 8).unwrap();
+        assert_eq!(consumed, src.len());
+        let Tree::Attribute { attribs, inner } = tree else {
+            panic!("expected Attribute")
+        };
+        assert_eq!(attribs.len(), 1);
+        assert!(matches!(attribs[0].0, Tree::Leaf(Value::SimpleString(b"meta"))));
+        assert!(matches!(attribs[0].1, Tree::Leaf(Value::Integer(42))));
+        let Tree::Array(elems) = *inner else {
+            panic!("expected Array inner")
+        };
+        assert_eq!(elems.len(), 2);
+        assert!(matches!(elems[0], Tree::Leaf(Value::Integer(1))));
+        assert!(matches!(elems[1], Tree::Leaf(Value::Integer(2))));
+    }
+
+    #[test]
+    fn test_attribute_with_map_inner() {
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        // |1\r\n  +meta\r\n  :1\r\n  %1\r\n  +k\r\n  :99\r\n
+        let src = b"|1\r\n+meta\r\n:1\r\n%1\r\n+k\r\n:99\r\n";
+        let (tree, consumed) = decode_tree(src, &mut bump, 8).unwrap();
+        assert_eq!(consumed, src.len());
+        let Tree::Attribute { attribs: _, inner } = tree else {
+            panic!("expected Attribute")
+        };
+        let Tree::Map(pairs) = *inner else {
+            panic!("expected Map inner")
+        };
+        assert_eq!(pairs.len(), 1);
+        assert!(matches!(pairs[0].0, Tree::Leaf(Value::SimpleString(b"k"))));
+        assert!(matches!(pairs[0].1, Tree::Leaf(Value::Integer(99))));
+    }
+
+    #[test]
+    fn test_nested_attribute() {
+        // Outer Attribute whose inner reply is itself an Attribute.
+        // Exercises the inner_slot.write + assume_init_ref path with a non-leaf inner.
+        // |1\r\n  +a\r\n  :1\r\n  |1\r\n  +b\r\n  :2\r\n  +payload\r\n
+        let src = b"|1\r\n+a\r\n:1\r\n|1\r\n+b\r\n:2\r\n+payload\r\n";
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let (tree, consumed) = decode_tree(src, &mut bump, 8).unwrap();
+        assert_eq!(consumed, src.len());
+        let Tree::Attribute { attribs, inner } = tree else {
+            panic!("expected outer Attribute")
+        };
+        assert_eq!(attribs.len(), 1);
+        assert!(matches!(attribs[0].0, Tree::Leaf(Value::SimpleString(b"a"))));
+        let Tree::Attribute { attribs: inner_attribs, inner: innermost } = *inner else {
+            panic!("expected inner Attribute")
+        };
+        assert_eq!(inner_attribs.len(), 1);
+        assert!(matches!(inner_attribs[0].0, Tree::Leaf(Value::SimpleString(b"b"))));
+        assert!(matches!(*innermost, Tree::Leaf(Value::SimpleString(b"payload"))));
+    }
+
+    // --- Gap 2: depth boundary interactions for Attribute ---
+
+    #[test]
+    fn test_attribute_itself_rejected_at_max_depth_zero() {
+        // Attribute is at depth=0; max_depth=0 → 0 >= 0 → DepthLimitExceeded
+        // before decoding any pairs or the inner reply.
+        let src = b"|1\r\n+ttl\r\n:100\r\n+payload\r\n";
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let err = decode_tree(src, &mut bump, 0).unwrap_err();
+        assert_eq!(err, Resp3Error::DepthLimitExceeded);
+    }
+
+    #[test]
+    fn test_attribute_scalar_inner_at_depth_boundary_succeeds() {
+        // max_depth=1: Attribute at depth=0 passes the guard (0 < 1).
+        // Its pairs and the scalar inner reply are all decoded at depth=1, which
+        // decode_pairs / decode_tree_inner accept for leaf values.
+        let src = b"|1\r\n+ttl\r\n:100\r\n+payload\r\n";
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let (tree, consumed) = decode_tree(src, &mut bump, 1).unwrap();
+        assert_eq!(consumed, src.len());
+        assert!(matches!(tree, Tree::Attribute { .. }));
+    }
+
+    #[test]
+    fn test_attribute_aggregate_inner_exceeds_depth_limit() {
+        // max_depth=1: Attribute at depth=0 passes the guard.
+        // The inner reply is an Array decoded at depth=1; decode_children then
+        // checks `1 >= 1 && len > 0` → DepthLimitExceeded.
+        let src = b"|1\r\n+ttl\r\n:100\r\n*1\r\n:1\r\n";
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let err = decode_tree(src, &mut bump, 1).unwrap_err();
+        assert_eq!(err, Resp3Error::DepthLimitExceeded);
+    }
+
+    #[test]
+    fn test_attribute_aggregate_pairs_exceed_depth_limit() {
+        // max_depth=1: Attribute at depth=0 passes the guard.
+        // A pair value is itself an Array decoded at depth=1; that Array's children
+        // are at depth=2 > max_depth=1 → DepthLimitExceeded inside decode_pairs.
+        // |1\r\n  +ttl\r\n  *1\r\n:1\r\n  +payload\r\n
+        let src = b"|1\r\n+ttl\r\n*1\r\n:1\r\n+payload\r\n";
+        let mut backing = [0u8; 4096];
+        let mut bump = BumpArena::new(&mut backing);
+        let err = decode_tree(src, &mut bump, 1).unwrap_err();
+        assert_eq!(err, Resp3Error::DepthLimitExceeded);
+    }
+
     #[test]
     fn test_arena_reuse_via_drop() {
         let mut backing = [0u8; 4096];
