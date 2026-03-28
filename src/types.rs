@@ -26,6 +26,18 @@ pub enum Value<'a> {
     Attribute { data: &'a [u8], len: usize },
     /// Out-of-band push message with `len` elements. `data` points at the first element.
     Push { data: &'a [u8], len: usize },
+    /// Streamed bulk string header: `$?\r\n`
+    StreamedString,
+    /// One chunk of a streamed string: `;<len>\r\n<bytes>\r\n`
+    Chunk(&'a [u8]),
+    /// End of a streamed aggregate or streamed string: `.\r\n`
+    EndOfStream,
+    /// Streamed array header: `*?\r\n`
+    StreamedArray,
+    /// Streamed map header: `%?\r\n`
+    StreamedMap,
+    /// Streamed set header: `~?\r\n`
+    StreamedSet,
 }
 
 /// Returns the bytes before the first `\r\n`, or `Incomplete` if not found.
@@ -78,6 +90,19 @@ fn parse_bulk(src: &[u8]) -> Result<(&[u8], usize), Resp3Error> {
     Ok((&src[header_end..data_end], data_end + 2))
 }
 
+fn validate_double_bytes(s: &str) -> Result<(), Resp3Error> {
+    if s == "inf" || s == "-inf" {
+        return Ok(());
+    }
+    if s.bytes().any(|b| b == b'e' || b == b'E') {
+        return Err(Resp3Error::InvalidProtocol("exponential notation not allowed in double"));
+    }
+    if s.starts_with('.') || s.starts_with("-.") {
+        return Err(Resp3Error::InvalidProtocol("double must not start with '.'"));
+    }
+    Ok(())
+}
+
 impl<'a> Value<'a> {
     /// Parses a RESP3 frame from a byte slice.
     /// Returns the `Value` (holding references into `src`) and the number of bytes consumed.
@@ -108,6 +133,7 @@ impl<'a> Value<'a> {
                 let line = find_line(&src[1..])?;
                 let s = core::str::from_utf8(line)
                     .map_err(|_| Resp3Error::InvalidProtocol("non-UTF8 in double"))?;
+                validate_double_bytes(s)?;
                 let v = s
                     .parse::<f64>()
                     .map_err(|_| Resp3Error::InvalidProtocol("invalid double"))?;
@@ -142,10 +168,33 @@ impl<'a> Value<'a> {
                     _ => Err(Resp3Error::InvalidProtocol("invalid boolean value")),
                 }
             }
-            // BulkString: $<len>\r\n<data>\r\n
+            // BulkString: $<len>\r\n<data>\r\n  (also handles RESP2 $-1\r\n null and $?\r\n streamed)
             b'$' => {
+                let len_line = find_line(&src[1..])?;
+                if len_line == b"?" {
+                    // sigil(1) + "?"(1) + CRLF(2) = 4
+                    return Ok((Value::StreamedString, 4));
+                }
+                if len_line == b"-1" {
+                    return Ok((Value::Null, 5)); // sigil(1) + "-1"(2) + CRLF(2)
+                }
                 let (data, consumed) = parse_bulk(src)?;
                 Ok((Value::BulkString(data), consumed))
+            }
+            // Chunk: ;<len>\r\n<data>\r\n
+            b';' => {
+                let (data, consumed) = parse_bulk(src)?;
+                Ok((Value::Chunk(data), consumed))
+            }
+            // End of stream: .\r\n
+            b'.' => {
+                if src.len() < 3 {
+                    return Err(Resp3Error::Incomplete);
+                }
+                if &src[1..3] != b"\r\n" {
+                    return Err(Resp3Error::InvalidProtocol("malformed end of stream"));
+                }
+                Ok((Value::EndOfStream, 3))
             }
             // BulkError: !<len>\r\n<data>\r\n
             b'!' => {
@@ -174,18 +223,33 @@ impl<'a> Value<'a> {
                     consumed,
                 ))
             }
-            // Array: *<len>\r\n<elements...>
+            // Array: *<len>\r\n<elements...>  (also handles RESP2 *-1\r\n null and *?\r\n streamed)
             b'*' => {
+                let count_line = find_line(&src[1..])?;
+                if count_line == b"?" {
+                    return Ok((Value::StreamedArray, 4));
+                }
+                if count_line == b"-1" {
+                    return Ok((Value::Null, 5));
+                }
                 let (len, consumed) = parse_aggregate_header(src)?;
                 Ok((Value::Array { data: &src[consumed..], len }, consumed))
             }
             // Map: %<len>\r\n<key><value>...  (2×len elements)
             b'%' => {
+                let count_line = find_line(&src[1..])?;
+                if count_line == b"?" {
+                    return Ok((Value::StreamedMap, 4));
+                }
                 let (len, consumed) = parse_aggregate_header(src)?;
                 Ok((Value::Map { data: &src[consumed..], len }, consumed))
             }
             // Set: ~<len>\r\n<elements...>
             b'~' => {
+                let count_line = find_line(&src[1..])?;
+                if count_line == b"?" {
+                    return Ok((Value::StreamedSet, 4));
+                }
                 let (len, consumed) = parse_aggregate_header(src)?;
                 Ok((Value::Set { data: &src[consumed..], len }, consumed))
             }
@@ -487,5 +551,100 @@ mod tests {
             }
             other => panic!("expected Push, got {other:?}"),
         }
+    }
+
+    // --- Double validation ---
+
+    #[test]
+    fn test_double_exponential_rejected() {
+        let result = Value::decode(b",1e5\r\n");
+        assert!(matches!(result, Err(Resp3Error::InvalidProtocol(_))));
+    }
+
+    #[test]
+    fn test_double_leading_dot_rejected() {
+        let result = Value::decode(b",.5\r\n");
+        assert!(matches!(result, Err(Resp3Error::InvalidProtocol(_))));
+    }
+
+    #[test]
+    fn test_double_inf() {
+        assert_eq!(Value::decode(b",inf\r\n"), Ok((Value::Double(f64::INFINITY), 6)));
+    }
+
+    #[test]
+    fn test_double_neg_inf() {
+        assert_eq!(Value::decode(b",-inf\r\n"), Ok((Value::Double(f64::NEG_INFINITY), 7)));
+    }
+
+    // --- RESP2 null compatibility ---
+
+    #[test]
+    fn test_resp2_null_bulk() {
+        assert_eq!(Value::decode(b"$-1\r\n"), Ok((Value::Null, 5)));
+    }
+
+    #[test]
+    fn test_resp2_null_array() {
+        assert_eq!(Value::decode(b"*-1\r\n"), Ok((Value::Null, 5)));
+    }
+
+    // --- Streaming support ---
+
+    #[test]
+    fn test_streamed_string_header() {
+        assert_eq!(Value::decode(b"$?\r\n"), Ok((Value::StreamedString, 4)));
+    }
+
+    #[test]
+    fn test_chunk() {
+        let (frame, n) = Value::decode(b";5\r\nhello\r\n").unwrap();
+        assert_eq!(frame, Value::Chunk(b"hello"));
+        assert_eq!(n, 11);
+    }
+
+    #[test]
+    fn test_chunk_incomplete() {
+        assert_eq!(Value::decode(b";5\r\nhel"), Err(Resp3Error::Incomplete));
+    }
+
+    #[test]
+    fn test_end_of_stream() {
+        assert_eq!(Value::decode(b".\r\n"), Ok((Value::EndOfStream, 3)));
+    }
+
+    #[test]
+    fn test_end_of_stream_incomplete() {
+        assert_eq!(Value::decode(b"."), Err(Resp3Error::Incomplete));
+    }
+
+    #[test]
+    fn test_streamed_array_header() {
+        assert_eq!(Value::decode(b"*?\r\n"), Ok((Value::StreamedArray, 4)));
+    }
+
+    #[test]
+    fn test_streamed_map_header() {
+        assert_eq!(Value::decode(b"%?\r\n"), Ok((Value::StreamedMap, 4)));
+    }
+
+    #[test]
+    fn test_streamed_set_header() {
+        assert_eq!(Value::decode(b"~?\r\n"), Ok((Value::StreamedSet, 4)));
+    }
+
+    #[test]
+    fn test_streamed_string_one_byte_at_a_time() {
+        // Feed a chunked buffer one byte at a time; Incomplete must be returned
+        // at every byte boundary except the last.
+        let full = b"$?\r\n";
+        for i in 0..full.len() - 1 {
+            assert_eq!(
+                Value::decode(&full[..i + 1]),
+                Err(Resp3Error::Incomplete),
+                "expected Incomplete at offset {i}"
+            );
+        }
+        assert_eq!(Value::decode(full), Ok((Value::StreamedString, 4)));
     }
 }
