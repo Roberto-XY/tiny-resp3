@@ -63,6 +63,19 @@ impl<'mem> BumpArena<'mem> {
         &mut self,
         len: usize,
     ) -> Result<&'mem mut [MaybeUninit<T>], Resp3Error> {
+        // A zero-length slice needs no backing memory, but slice::from_raw_parts_mut
+        // still requires the pointer to be non-null and aligned for T even when len=0.
+        // Using the buffer's raw pointer is unsafe here: an empty Vec<u8> (or any
+        // u8-aligned slice) can have a dangling pointer whose address is not a multiple
+        // of align_of::<T>().  Return a properly-typed NonNull::dangling() instead,
+        // which always satisfies these preconditions.
+        if len == 0 {
+            let ptr = core::ptr::NonNull::<MaybeUninit<T>>::dangling().as_ptr();
+            // Safety: ptr is non-null and aligned (NonNull::dangling() returns a pointer
+            // at address align_of::<T>()), and len = 0 so no memory is ever accessed.
+            return Ok(unsafe { core::slice::from_raw_parts_mut(ptr, 0) });
+        }
+
         let align = align_of::<T>();
         let elem_size = size_of::<MaybeUninit<T>>();
 
@@ -199,6 +212,27 @@ mod tests {
             arena.alloc_slice_uninit::<u8>(usize::MAX).unwrap_err(),
             Resp3Error::ArenaFull
         );
+    }
+
+    // --- Regression: zero-length alloc on empty or misaligned buffer ---
+
+    #[test]
+    fn test_zero_len_alloc_on_zero_size_backing() {
+        // Regression for: alloc_slice_uninit::<T>(0) on an empty backing slice
+        // passed the bump-pointer guards (end=0 ≤ buf.len()=0) and called
+        // slice::from_raw_parts_mut with the buffer's raw pointer.  For an empty
+        // slice or a Vec<u8>::new(), that pointer is a u8-aligned dangling sentinel
+        // (addr 1 on most platforms) — not aligned for larger T like u64.
+        // The nightly UB checker inside from_raw_parts_mut panics in this case.
+        //
+        // Fix: len==0 returns NonNull::<MaybeUninit<T>>::dangling() which is always
+        // non-null and properly aligned for T, bypassing the buffer entirely.
+        let mut backing = [0u8; 0]; // zero-size array; pointer alignment is 1
+        let mut arena = BumpArena::new(&mut backing);
+        // u64 needs 8-byte alignment; the buffer pointer does not guarantee that.
+        let s = arena.alloc_slice_uninit::<u64>(0).unwrap();
+        assert_eq!(s.len(), 0);
+        assert_eq!(arena.used(), 0);
     }
 
     // --- Gap 3: elem_size × len multiplication overflow ---
