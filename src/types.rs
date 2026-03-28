@@ -16,6 +16,16 @@ pub enum Value<'a> {
         encoding: &'a [u8; 3],
         data: &'a [u8],
     },
+    /// Ordered sequence of `len` elements. `data` points at the first element.
+    Array { data: &'a [u8], len: usize },
+    /// `len` key-value pairs (2×`len` total elements). `data` points at the first key.
+    Map { data: &'a [u8], len: usize },
+    /// Unordered set of `len` elements. `data` points at the first element.
+    Set { data: &'a [u8], len: usize },
+    /// Auxiliary map of `len` pairs preceding another reply. `data` points at the first key.
+    Attribute { data: &'a [u8], len: usize },
+    /// Out-of-band push message with `len` elements. `data` points at the first element.
+    Push { data: &'a [u8], len: usize },
 }
 
 /// Returns the bytes before the first `\r\n`, or `Incomplete` if not found.
@@ -40,6 +50,15 @@ fn parse_len(src: &[u8]) -> Result<usize, Resp3Error> {
         core::str::from_utf8(src).map_err(|_| Resp3Error::InvalidProtocol("non-UTF8 in length"))?;
     s.parse::<usize>()
         .map_err(|_| Resp3Error::InvalidProtocol("invalid length"))
+}
+
+/// Parses `sigil + count_digits + \r\n` for aggregate types.
+/// Returns `(element_count, header_consumed)`. `src` must start at the sigil byte.
+fn parse_aggregate_header(src: &[u8]) -> Result<(usize, usize), Resp3Error> {
+    let count_line = find_line(&src[1..])?;
+    let count = parse_len(count_line)?;
+    let consumed = 1 + count_line.len() + 2; // sigil + digits + CRLF
+    Ok((count, consumed))
 }
 
 /// Parses a bulk payload (BulkString, BulkError, VerbatimString).
@@ -155,7 +174,69 @@ impl<'a> Value<'a> {
                     consumed,
                 ))
             }
+            // Array: *<len>\r\n<elements...>
+            b'*' => {
+                let (len, consumed) = parse_aggregate_header(src)?;
+                Ok((Value::Array { data: &src[consumed..], len }, consumed))
+            }
+            // Map: %<len>\r\n<key><value>...  (2×len elements)
+            b'%' => {
+                let (len, consumed) = parse_aggregate_header(src)?;
+                Ok((Value::Map { data: &src[consumed..], len }, consumed))
+            }
+            // Set: ~<len>\r\n<elements...>
+            b'~' => {
+                let (len, consumed) = parse_aggregate_header(src)?;
+                Ok((Value::Set { data: &src[consumed..], len }, consumed))
+            }
+            // Attribute: |<len>\r\n<key><value>...  (2×len elements)
+            b'|' => {
+                let (len, consumed) = parse_aggregate_header(src)?;
+                Ok((Value::Attribute { data: &src[consumed..], len }, consumed))
+            }
+            // Push: ><len>\r\n<elements...>
+            b'>' => {
+                let (len, consumed) = parse_aggregate_header(src)?;
+                Ok((Value::Push { data: &src[consumed..], len }, consumed))
+            }
             _ => Err(Resp3Error::InvalidProtocol("unknown type byte")),
+        }
+    }
+}
+
+/// Iterator over the elements of an aggregate [`Value`].
+///
+/// Construct via [`AggregateIter::new`] from the `data` and `len` (or `2 * len` for
+/// `Map`/`Attribute`) fields of an aggregate variant. Each call to [`Iterator::next`]
+/// decodes one RESP3 frame from the remaining buffer.
+pub struct AggregateIter<'a> {
+    buf: &'a [u8],
+    remaining: usize,
+}
+
+impl<'a> AggregateIter<'a> {
+    /// Creates an iterator that will yield `count` frames from `data`.
+    ///
+    /// For `Map` and `Attribute` pass `2 * len` as `count` to iterate all key-value pairs.
+    pub fn new(data: &'a [u8], count: usize) -> Self {
+        Self { buf: data, remaining: count }
+    }
+}
+
+impl<'a> Iterator for AggregateIter<'a> {
+    type Item = Result<Value<'a>, Resp3Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        match Value::decode(self.buf) {
+            Err(e) => Some(Err(e)),
+            Ok((value, consumed)) => {
+                self.buf = &self.buf[consumed..];
+                self.remaining -= 1;
+                Some(Ok(value))
+            }
         }
     }
 }
@@ -263,5 +344,148 @@ mod tests {
             Value::BigNumber(b"3492890328409238509324850943850943825024385")
         );
         assert_eq!(n, 46);
+    }
+
+    // --- Aggregate types ---
+
+    #[test]
+    fn test_aggregate_header_incomplete() {
+        assert_eq!(Value::decode(b"*3"), Err(Resp3Error::Incomplete));
+    }
+
+    #[test]
+    fn test_array_empty() {
+        let input = b"*0\r\n";
+        let (frame, n) = Value::decode(input).unwrap();
+        assert_eq!(n, 4);
+        match frame {
+            Value::Array { len, data } => {
+                assert_eq!(len, 0);
+                let mut iter = AggregateIter::new(data, len);
+                assert!(iter.next().is_none());
+            }
+            other => panic!("expected Array, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_array_of_integers() {
+        let input = b"*3\r\n:1\r\n:2\r\n:3\r\n";
+        let (frame, n) = Value::decode(input).unwrap();
+        assert_eq!(n, 4); // header only
+        match frame {
+            Value::Array { len, data } => {
+                assert_eq!(len, 3);
+                let mut iter = AggregateIter::new(data, len);
+                assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
+                assert_eq!(iter.next(), Some(Ok(Value::Integer(2))));
+                assert_eq!(iter.next(), Some(Ok(Value::Integer(3))));
+                assert!(iter.next().is_none());
+            }
+            other => panic!("expected Array, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_array_incomplete_data() {
+        // Header decodes fine but data is missing
+        let input = b"*3\r\n:1\r\n";
+        let (frame, _) = Value::decode(input).unwrap();
+        match frame {
+            Value::Array { len, data } => {
+                let mut iter = AggregateIter::new(data, len);
+                assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
+                assert_eq!(iter.next(), Some(Err(Resp3Error::Incomplete)));
+            }
+            other => panic!("expected Array, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_nested_array() {
+        // Decode an inner array from the `data` field of an outer array.
+        // AggregateIter is designed for flat structures; for nested arrays the
+        // caller decodes each element manually and tracks `consumed` itself.
+        let input = b"*2\r\n*2\r\n:1\r\n:2\r\n:3\r\n";
+        let (outer, outer_consumed) = Value::decode(input).unwrap();
+        assert_eq!(outer_consumed, 4);
+        let Value::Array { data: outer_data, len: 2 } = outer else {
+            panic!("expected outer Array");
+        };
+
+        // Decode first outer element (inner array header).
+        let (inner, inner_header_consumed) = Value::decode(outer_data).unwrap();
+        let Value::Array { data: inner_data, len: 2 } = inner else {
+            panic!("expected inner Array");
+        };
+        assert_eq!(inner_header_consumed, 4);
+
+        // Iterate inner array elements.
+        let mut inner_iter = AggregateIter::new(inner_data, 2);
+        assert_eq!(inner_iter.next(), Some(Ok(Value::Integer(1))));
+        assert_eq!(inner_iter.next(), Some(Ok(Value::Integer(2))));
+        assert!(inner_iter.next().is_none());
+
+        // Decode second outer element, skipping past inner header + inner elements.
+        // inner_data starts at ":1\r\n:2\r\n:3\r\n"; inner elements consume 4+4=8 bytes.
+        let inner_elems_consumed = 4 + 4;
+        let rest = &outer_data[inner_header_consumed + inner_elems_consumed..];
+        let (third, _) = Value::decode(rest).unwrap();
+        assert_eq!(third, Value::Integer(3));
+    }
+
+    #[test]
+    fn test_map() {
+        let input = b"%2\r\n+key1\r\n:1\r\n+key2\r\n:2\r\n";
+        let (frame, n) = Value::decode(input).unwrap();
+        assert_eq!(n, 4); // header: % + '2' + \r\n
+        match frame {
+            Value::Map { len, data } => {
+                assert_eq!(len, 2);
+                let mut iter = AggregateIter::new(data, 2 * len);
+                assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"key1"))));
+                assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
+                assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"key2"))));
+                assert_eq!(iter.next(), Some(Ok(Value::Integer(2))));
+                assert!(iter.next().is_none());
+            }
+            other => panic!("expected Map, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_set() {
+        let input = b"~3\r\n:1\r\n:2\r\n:3\r\n";
+        let (frame, n) = Value::decode(input).unwrap();
+        assert_eq!(n, 4);
+        match frame {
+            Value::Set { len, data } => {
+                assert_eq!(len, 3);
+                let mut iter = AggregateIter::new(data, len);
+                assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
+                assert_eq!(iter.next(), Some(Ok(Value::Integer(2))));
+                assert_eq!(iter.next(), Some(Ok(Value::Integer(3))));
+                assert!(iter.next().is_none());
+            }
+            other => panic!("expected Set, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_push() {
+        let input = b">3\r\n+subscribe\r\n+channel\r\n:1\r\n";
+        let (frame, n) = Value::decode(input).unwrap();
+        assert_eq!(n, 4);
+        match frame {
+            Value::Push { len, data } => {
+                assert_eq!(len, 3);
+                let mut iter = AggregateIter::new(data, len);
+                assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"subscribe"))));
+                assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"channel"))));
+                assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
+                assert!(iter.next().is_none());
+            }
+            other => panic!("expected Push, got {other:?}"),
+        }
     }
 }

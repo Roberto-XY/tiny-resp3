@@ -20,6 +20,14 @@ fn make_bulk(n: usize) -> Vec<u8> {
     v
 }
 
+fn make_array(elem_count: usize) -> Vec<u8> {
+    let mut v = format!("*{elem_count}\r\n").into_bytes();
+    for i in 0..elem_count {
+        v.extend_from_slice(format!(":{i}\r\n").as_bytes());
+    }
+    v
+}
+
 fn make_verbatim(n: usize) -> Vec<u8> {
     let mut v = format!("={}\r\n", 4 + n).into_bytes();
     v.extend_from_slice(b"txt:");
@@ -91,6 +99,16 @@ fn main() {
         Case {
             name: "verbatim_1kb_100",
             frame: make_verbatim(1_024),
+            count: 100,
+        },
+        Case {
+            name: "array_10elems_1k",
+            frame: make_array(10),
+            count: 1_000,
+        },
+        Case {
+            name: "array_100elems_100",
+            frame: make_array(100),
             count: 100,
         },
     ];
