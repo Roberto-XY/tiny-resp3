@@ -5,8 +5,19 @@ use crate::error::Resp3Error;
 /// Bump allocator over a caller-provided byte slice.
 ///
 /// Allocations are handed out sequentially with proper alignment. Memory
-/// cannot be reclaimed individually; call [`reset`](BumpArena::reset) to
-/// reclaim everything at once.
+/// cannot be reclaimed individually; the intended pattern is to let the arena
+/// (and all allocations from it) go out of scope, then pass the same backing
+/// buffer to a new [`BumpArena::new`] call. Because allocations carry the
+/// backing buffer's lifetime `'mem`, the borrow checker enforces that no live
+/// allocations remain before the buffer can be re-borrowed.
+///
+/// ```ignore
+/// let mut backing = [0u8; 1024];
+/// loop {
+///     let mut arena = BumpArena::new(&mut backing);
+///     // ... allocate, use, let allocations drop ...
+/// } // arena drops here; backing is free for the next iteration
+/// ```
 ///
 /// The key lifetime design: [`alloc_slice_uninit`](BumpArena::alloc_slice_uninit)
 /// returns `&'mem mut [MaybeUninit<T>]` tied to the *backing buffer* lifetime
@@ -22,11 +33,18 @@ impl<'mem> BumpArena<'mem> {
         Self { buf, offset: 0 }
     }
 
-    /// Reclaim all memory. Callers must ensure no live slices from this arena
-    /// remain — the `'mem` lifetime on those slices ties them to the backing
-    /// buffer, not to this struct, so the compiler cannot enforce this.
-    pub fn reset(&mut self) {
-        self.offset = 0;
+    /// Consume the arena and return the entire backing buffer.
+    ///
+    /// Useful when you need to recover the buffer reference mid-function rather
+    /// than relying on scope-based dropping. Callers must ensure all slices
+    /// previously allocated from this arena are no longer live — the `'mem`
+    /// lifetime on those slices ties them to the backing buffer, not to this
+    /// struct, so the compiler cannot enforce this invariant here.
+    ///
+    /// For the common tight-loop pattern, prefer simply letting the arena drop
+    /// at the end of the loop body instead.
+    pub fn into_buf(self) -> &'mem mut [u8] {
+        self.buf
     }
 
     /// Number of bytes used so far.
@@ -144,14 +162,26 @@ mod tests {
     }
 
     #[test]
-    fn test_reset_allows_reuse() {
+    fn test_recreate_allows_reuse() {
         let mut backing = [0u8; 8];
+        {
+            let mut arena = BumpArena::new(&mut backing);
+            arena.alloc_slice_uninit::<u8>(8).unwrap();
+            assert_eq!(arena.alloc_slice_uninit::<u8>(1).unwrap_err(), Resp3Error::ArenaFull);
+        } // arena and all allocations drop here; backing is free
+        // After recreating, the full buffer is available again
         let mut arena = BumpArena::new(&mut backing);
-        arena.alloc_slice_uninit::<u8>(8).unwrap();
-        assert_eq!(arena.alloc_slice_uninit::<u8>(1).unwrap_err(), Resp3Error::ArenaFull);
-        arena.reset();
-        // After reset, the full buffer is available again
         assert!(arena.alloc_slice_uninit::<u8>(8).is_ok());
+    }
+
+    #[test]
+    fn test_into_buf_recovers_buffer() {
+        let mut backing = [0u8; 8];
+        let arena = BumpArena::new(&mut backing);
+        let buf = arena.into_buf();
+        // Buffer is fully usable again via a new arena
+        let mut arena2 = BumpArena::new(buf);
+        assert!(arena2.alloc_slice_uninit::<u8>(8).is_ok());
     }
 
     #[test]
