@@ -71,8 +71,6 @@ fn clean_line_bytes(raw: Vec<u8>) -> Vec<u8> {
 
 // ---------------------------------------------------------------------------
 // OwnedValue: owned mirror of Value<'a> for structured fuzzing.
-// Streaming types are excluded — they are multi-frame sequences and don't
-// round-trip as single self-contained frames.
 // ---------------------------------------------------------------------------
 
 const MAX_DEPTH: u8 = 4;
@@ -90,10 +88,18 @@ enum OwnedValue {
     BigNumber(OwnedBigNumber),
     BulkError(Vec<u8>),
     VerbatimString { encoding: [u8; 3], data: Vec<u8> },
+    ZeroLenBulkString,
+    StreamedString,
+    Chunk(Vec<u8>),
+    EndOfStream,
+    StreamedArray,
+    StreamedMap,
+    StreamedSet,
     Array(Vec<OwnedValue>),
     Map(Vec<(OwnedValue, OwnedValue)>),
     Set(Vec<OwnedValue>),
     Push(Vec<OwnedValue>),
+    Attribute(Vec<(OwnedValue, OwnedValue)>),
 }
 
 impl<'a> Arbitrary<'a> for OwnedValue {
@@ -124,8 +130,8 @@ fn make_pairs(
 
 impl OwnedValue {
     fn make(u: &mut Unstructured<'_>, depth: u8) -> arbitrary::Result<Self> {
-        // At max depth only generate scalar variants (0..=10)
-        let hi: u8 = if depth >= MAX_DEPTH { 10 } else { 14 };
+        // At max depth only generate scalar/streamed variants (0..=16)
+        let hi: u8 = if depth >= MAX_DEPTH { 16 } else { 21 };
         match u.int_in_range(0..=hi)? {
             0 => Ok(Self::SimpleString(clean_line_bytes(u.arbitrary()?))),
             1 => Ok(Self::SimpleError(clean_line_bytes(u.arbitrary()?))),
@@ -140,11 +146,18 @@ impl OwnedValue {
                 encoding: u.arbitrary()?,
                 data: u.arbitrary()?,
             }),
-            10 => Ok(Self::BulkString(vec![])), // zero-length edge case
-            11 => make_children(u, depth).map(Self::Array),
-            12 => make_pairs(u, depth).map(Self::Map),
-            13 => make_children(u, depth).map(Self::Set),
-            14 => make_children(u, depth).map(Self::Push),
+            10 => Ok(Self::ZeroLenBulkString),
+            11 => Ok(Self::StreamedString),
+            12 => Ok(Self::Chunk(u.arbitrary()?)),
+            13 => Ok(Self::EndOfStream),
+            14 => Ok(Self::StreamedArray),
+            15 => Ok(Self::StreamedMap),
+            16 => Ok(Self::StreamedSet),
+            17 => make_children(u, depth).map(Self::Array),
+            18 => make_pairs(u, depth).map(Self::Map),
+            19 => make_children(u, depth).map(Self::Set),
+            20 => make_children(u, depth).map(Self::Push),
+            21 => make_pairs(u, depth).map(Self::Attribute),
             _ => unreachable!(),
         }
     }
@@ -192,6 +205,19 @@ impl OwnedValue {
                 out.extend_from_slice(data);
                 out.extend_from_slice(b"\r\n");
             }
+            Self::ZeroLenBulkString => {
+                out.extend_from_slice(b"$0\r\n\r\n");
+            }
+            Self::StreamedString => out.extend_from_slice(b"$?\r\n"),
+            Self::Chunk(d) => {
+                out.extend_from_slice(format!(";{}\r\n", d.len()).as_bytes());
+                out.extend_from_slice(d);
+                out.extend_from_slice(b"\r\n");
+            }
+            Self::EndOfStream => out.extend_from_slice(b".\r\n"),
+            Self::StreamedArray => out.extend_from_slice(b"*?\r\n"),
+            Self::StreamedMap => out.extend_from_slice(b"%?\r\n"),
+            Self::StreamedSet => out.extend_from_slice(b"~?\r\n"),
             Self::Array(elems) => {
                 out.extend_from_slice(format!("*{}\r\n", elems.len()).as_bytes());
                 for e in elems {
@@ -215,6 +241,13 @@ impl OwnedValue {
                 out.extend_from_slice(format!(">{}\r\n", elems.len()).as_bytes());
                 for e in elems {
                     e.encode_into(out);
+                }
+            }
+            Self::Attribute(pairs) => {
+                out.extend_from_slice(format!("|{}\r\n", pairs.len()).as_bytes());
+                for (k, v) in pairs {
+                    k.encode_into(out);
+                    v.encode_into(out);
                 }
             }
         }

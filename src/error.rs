@@ -4,4 +4,8 @@ pub enum Resp3Error {
     Incomplete,
     /// The bytes are present but violate the RESP3 spec.
     InvalidProtocol(&'static str),
+    /// The recursion depth limit was exceeded while decoding a nested aggregate.
+    DepthLimitExceeded,
+    /// The bump arena's backing buffer was exhausted.
+    ArenaFull,
 }
