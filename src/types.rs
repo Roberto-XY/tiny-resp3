@@ -1,5 +1,30 @@
 use crate::error::Resp3Error;
 
+/// The outcome of a single decode attempt.
+///
+/// Returned by [`Value::decode`] and [`decode_tree`](crate::tree::decode_tree).
+/// Separates the normal "need more bytes" buffering state from real protocol errors,
+/// which are surfaced via [`Err`].
+#[derive(Debug, PartialEq)]
+pub enum Frame<T> {
+    /// A complete value and the number of bytes consumed from the front of the source buffer.
+    Complete(T, usize),
+    /// The source buffer does not contain a full frame yet.
+    ///
+    /// Supply additional bytes and retry the decode from the same position.
+    Incomplete,
+}
+
+impl<T> Frame<T> {
+    /// Returns `Some((value, consumed))` if complete, `None` if incomplete.
+    pub fn complete(self) -> Option<(T, usize)> {
+        match self {
+            Frame::Complete(v, n) => Some((v, n)),
+            Frame::Incomplete => None,
+        }
+    }
+}
+
 /// RESP3 data types as defined by the protocol specification.
 #[derive(Debug, PartialEq)]
 pub enum Value<'a> {
@@ -16,29 +41,29 @@ pub enum Value<'a> {
         encoding: &'a [u8; 3],
         data: &'a [u8],
     },
-    /// Ordered sequence of `len` elements. `data` points at the first element.
+    /// Ordered sequence of `len` elements. `tail` is the remaining input starting at the first element.
     Array {
-        data: &'a [u8],
+        tail: &'a [u8],
         len: usize,
     },
-    /// `len` key-value pairs (2×`len` total elements). `data` points at the first key.
+    /// `len` key-value pairs (2×`len` total elements). `tail` is the remaining input starting at the first key.
     Map {
-        data: &'a [u8],
+        tail: &'a [u8],
         len: usize,
     },
-    /// Unordered set of `len` elements. `data` points at the first element.
+    /// Unordered set of `len` elements. `tail` is the remaining input starting at the first element.
     Set {
-        data: &'a [u8],
+        tail: &'a [u8],
         len: usize,
     },
-    /// Auxiliary map of `len` pairs preceding another reply. `data` points at the first key.
+    /// Auxiliary map of `len` pairs preceding another reply. `tail` is the remaining input starting at the first key.
     Attribute {
-        data: &'a [u8],
+        tail: &'a [u8],
         len: usize,
     },
-    /// Out-of-band push message with `len` elements. `data` points at the first element.
+    /// Out-of-band push message with `len` elements. `tail` is the remaining input starting at the first element.
     Push {
-        data: &'a [u8],
+        tail: &'a [u8],
         len: usize,
     },
     /// Streamed bulk string header: `$?\r\n`
@@ -128,8 +153,21 @@ fn validate_double_bytes(s: &str) -> Result<(), Resp3Error> {
 
 impl<'a> Value<'a> {
     /// Parses a RESP3 frame from a byte slice.
-    /// Returns the `Value` (holding references into `src`) and the number of bytes consumed.
-    pub fn decode(src: &'a [u8]) -> Result<(Self, usize), Resp3Error> {
+    ///
+    /// Returns [`Frame::Complete`]`(value, bytes_consumed)` on success, or
+    /// [`Frame::Incomplete`] when the buffer does not yet hold a full frame.
+    /// Real protocol violations are returned as [`Err`].
+    pub fn decode(src: &'a [u8]) -> Result<Frame<Value<'a>>, Resp3Error> {
+        match Self::decode_raw(src) {
+            Ok((v, n)) => Ok(Frame::Complete(v, n)),
+            Err(Resp3Error::Incomplete) => Ok(Frame::Incomplete),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Low-level decode: returns `Err(Resp3Error::Incomplete)` instead of `Frame`.
+    /// Used internally by [`AggregateIter`] and [`decode_tree`](crate::tree::decode_tree).
+    pub(crate) fn decode_raw(src: &'a [u8]) -> Result<(Self, usize), Resp3Error> {
         if src.is_empty() {
             return Err(Resp3Error::Incomplete);
         }
@@ -263,7 +301,7 @@ impl<'a> Value<'a> {
                 let (len, consumed) = parse_aggregate_header(src)?;
                 Ok((
                     Value::Array {
-                        data: &src[consumed..],
+                        tail: &src[consumed..],
                         len,
                     },
                     consumed,
@@ -278,7 +316,7 @@ impl<'a> Value<'a> {
                 let (len, consumed) = parse_aggregate_header(src)?;
                 Ok((
                     Value::Map {
-                        data: &src[consumed..],
+                        tail: &src[consumed..],
                         len,
                     },
                     consumed,
@@ -293,7 +331,7 @@ impl<'a> Value<'a> {
                 let (len, consumed) = parse_aggregate_header(src)?;
                 Ok((
                     Value::Set {
-                        data: &src[consumed..],
+                        tail: &src[consumed..],
                         len,
                     },
                     consumed,
@@ -304,7 +342,7 @@ impl<'a> Value<'a> {
                 let (len, consumed) = parse_aggregate_header(src)?;
                 Ok((
                     Value::Attribute {
-                        data: &src[consumed..],
+                        tail: &src[consumed..],
                         len,
                     },
                     consumed,
@@ -315,7 +353,7 @@ impl<'a> Value<'a> {
                 let (len, consumed) = parse_aggregate_header(src)?;
                 Ok((
                     Value::Push {
-                        data: &src[consumed..],
+                        tail: &src[consumed..],
                         len,
                     },
                     consumed,
@@ -328,7 +366,7 @@ impl<'a> Value<'a> {
 
 /// Iterator over the elements of an aggregate [`Value`].
 ///
-/// Construct via [`AggregateIter::new`] from the `data` and `len` (or `2 * len` for
+/// Construct via [`AggregateIter::new`] from the `tail` and `len` (or `2 * len` for
 /// `Map`/`Attribute`) fields of an aggregate variant. Each call to [`Iterator::next`]
 /// decodes one RESP3 frame from the remaining buffer.
 pub struct AggregateIter<'a> {
@@ -337,12 +375,12 @@ pub struct AggregateIter<'a> {
 }
 
 impl<'a> AggregateIter<'a> {
-    /// Creates an iterator that will yield `count` frames from `data`.
+    /// Creates an iterator that will yield `count` frames from `tail`.
     ///
     /// For `Map` and `Attribute` pass `2 * len` as `count` to iterate all key-value pairs.
-    pub fn new(data: &'a [u8], count: usize) -> Self {
+    pub fn new(tail: &'a [u8], count: usize) -> Self {
         Self {
-            buf: data,
+            buf: tail,
             remaining: count,
         }
     }
@@ -355,7 +393,7 @@ impl<'a> Iterator for AggregateIter<'a> {
         if self.remaining == 0 {
             return None;
         }
-        match Value::decode(self.buf) {
+        match Value::decode_raw(self.buf) {
             Err(e) => Some(Err(e)),
             Ok((value, consumed)) => {
                 self.buf = &self.buf[consumed..];
@@ -374,75 +412,93 @@ mod tests {
     #[test]
     fn test_integer_complete() {
         let input = b":1000\r\n";
-        assert_eq!(Value::decode(input), Ok((Value::Integer(1000), 7)));
+        assert_eq!(
+            Value::decode(input),
+            Ok(Frame::Complete(Value::Integer(1000), 7))
+        );
     }
 
     #[test]
     fn test_integer_incomplete() {
-        assert_eq!(Value::decode(b":10"), Err(Resp3Error::Incomplete));
+        assert_eq!(Value::decode(b":10"), Ok(Frame::Incomplete));
     }
 
     #[test]
     fn test_two_frame_buffer() {
         let input = b":1000\r\n:2000\r\n";
-        let (frame1, consumed1) = Value::decode(input).unwrap();
+        let (frame1, consumed1) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame1, Value::Integer(1000));
         assert_eq!(consumed1, 7);
 
-        let (frame2, consumed2) = Value::decode(&input[consumed1..]).unwrap();
+        let (frame2, consumed2) = Value::decode(&input[consumed1..])
+            .unwrap()
+            .complete()
+            .unwrap();
         assert_eq!(frame2, Value::Integer(2000));
         assert_eq!(consumed2, 7);
     }
 
     #[test]
     fn test_empty_input() {
-        assert_eq!(Value::decode(b""), Err(Resp3Error::Incomplete));
+        assert_eq!(Value::decode(b""), Ok(Frame::Incomplete));
     }
 
     #[test]
     fn test_simple_string() {
-        let (frame, n) = Value::decode(b"+OK\r\n").unwrap();
+        let (frame, n) = Value::decode(b"+OK\r\n").unwrap().complete().unwrap();
         assert_eq!(frame, Value::SimpleString(b"OK"));
         assert_eq!(n, 5);
     }
 
     #[test]
     fn test_simple_error() {
-        let (frame, n) = Value::decode(b"-ERR\r\n").unwrap();
+        let (frame, n) = Value::decode(b"-ERR\r\n").unwrap().complete().unwrap();
         assert_eq!(frame, Value::SimpleError(b"ERR"));
         assert_eq!(n, 6);
     }
 
     #[test]
     fn test_boolean_true() {
-        assert_eq!(Value::decode(b"#t\r\n"), Ok((Value::Boolean(true), 4)));
+        assert_eq!(
+            Value::decode(b"#t\r\n"),
+            Ok(Frame::Complete(Value::Boolean(true), 4))
+        );
     }
 
     #[test]
     fn test_boolean_false() {
-        assert_eq!(Value::decode(b"#f\r\n"), Ok((Value::Boolean(false), 4)));
+        assert_eq!(
+            Value::decode(b"#f\r\n"),
+            Ok(Frame::Complete(Value::Boolean(false), 4))
+        );
     }
 
     #[test]
     fn test_null() {
-        assert_eq!(Value::decode(b"_\r\n"), Ok((Value::Null, 3)));
+        assert_eq!(Value::decode(b"_\r\n"), Ok(Frame::Complete(Value::Null, 3)));
     }
 
     #[test]
     fn test_bulk_string() {
-        let (frame, n) = Value::decode(b"$5\r\nhello\r\n").unwrap();
+        let (frame, n) = Value::decode(b"$5\r\nhello\r\n")
+            .unwrap()
+            .complete()
+            .unwrap();
         assert_eq!(frame, Value::BulkString(b"hello"));
         assert_eq!(n, 11);
     }
 
     #[test]
     fn test_bulk_string_incomplete() {
-        assert_eq!(Value::decode(b"$5\r\nhel"), Err(Resp3Error::Incomplete));
+        assert_eq!(Value::decode(b"$5\r\nhel"), Ok(Frame::Incomplete));
     }
 
     #[test]
     fn test_verbatim_string() {
-        let (frame, n) = Value::decode(b"=9\r\ntxt:Hello\r\n").unwrap();
+        let (frame, n) = Value::decode(b"=9\r\ntxt:Hello\r\n")
+            .unwrap()
+            .complete()
+            .unwrap();
         assert_eq!(
             frame,
             Value::VerbatimString {
@@ -455,15 +511,17 @@ mod tests {
 
     #[test]
     fn test_double() {
-        let (frame, n) = Value::decode(b",1.5\r\n").unwrap();
+        let (frame, n) = Value::decode(b",1.5\r\n").unwrap().complete().unwrap();
         assert_eq!(frame, Value::Double(1.5));
         assert_eq!(n, 6);
     }
 
     #[test]
     fn test_big_number() {
-        let (frame, n) =
-            Value::decode(b"(3492890328409238509324850943850943825024385\r\n").unwrap();
+        let (frame, n) = Value::decode(b"(3492890328409238509324850943850943825024385\r\n")
+            .unwrap()
+            .complete()
+            .unwrap();
         assert_eq!(
             frame,
             Value::BigNumber(b"3492890328409238509324850943850943825024385")
@@ -475,18 +533,18 @@ mod tests {
 
     #[test]
     fn test_aggregate_header_incomplete() {
-        assert_eq!(Value::decode(b"*3"), Err(Resp3Error::Incomplete));
+        assert_eq!(Value::decode(b"*3"), Ok(Frame::Incomplete));
     }
 
     #[test]
     fn test_array_empty() {
         let input = b"*0\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(n, 4);
         match frame {
-            Value::Array { len, data } => {
+            Value::Array { len, tail } => {
                 assert_eq!(len, 0);
-                let mut iter = AggregateIter::new(data, len);
+                let mut iter = AggregateIter::new(tail, len);
                 assert!(iter.next().is_none());
             }
             other => panic!("expected Array, got {other:?}"),
@@ -496,12 +554,12 @@ mod tests {
     #[test]
     fn test_array_of_integers() {
         let input = b"*3\r\n:1\r\n:2\r\n:3\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(n, 4); // header only
         match frame {
-            Value::Array { len, data } => {
+            Value::Array { len, tail } => {
                 assert_eq!(len, 3);
-                let mut iter = AggregateIter::new(data, len);
+                let mut iter = AggregateIter::new(tail, len);
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(2))));
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(3))));
@@ -515,10 +573,10 @@ mod tests {
     fn test_array_incomplete_data() {
         // Header decodes fine but data is missing
         let input = b"*3\r\n:1\r\n";
-        let (frame, _) = Value::decode(input).unwrap();
+        let (frame, _) = Value::decode(input).unwrap().complete().unwrap();
         match frame {
-            Value::Array { len, data } => {
-                let mut iter = AggregateIter::new(data, len);
+            Value::Array { len, tail } => {
+                let mut iter = AggregateIter::new(tail, len);
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
                 assert_eq!(iter.next(), Some(Err(Resp3Error::Incomplete)));
             }
@@ -528,14 +586,14 @@ mod tests {
 
     #[test]
     fn test_nested_array() {
-        // Decode an inner array from the `data` field of an outer array.
+        // Decode an inner array from the `tail` field of an outer array.
         // AggregateIter is designed for flat structures; for nested arrays the
         // caller decodes each element manually and tracks `consumed` itself.
         let input = b"*2\r\n*2\r\n:1\r\n:2\r\n:3\r\n";
-        let (outer, outer_consumed) = Value::decode(input).unwrap();
+        let (outer, outer_consumed) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(outer_consumed, 4);
         let Value::Array {
-            data: outer_data,
+            tail: outer_tail,
             len: 2,
         } = outer
         else {
@@ -543,9 +601,9 @@ mod tests {
         };
 
         // Decode first outer element (inner array header).
-        let (inner, inner_header_consumed) = Value::decode(outer_data).unwrap();
+        let (inner, inner_header_consumed) = Value::decode(outer_tail).unwrap().complete().unwrap();
         let Value::Array {
-            data: inner_data,
+            tail: inner_tail,
             len: 2,
         } = inner
         else {
@@ -554,28 +612,28 @@ mod tests {
         assert_eq!(inner_header_consumed, 4);
 
         // Iterate inner array elements.
-        let mut inner_iter = AggregateIter::new(inner_data, 2);
+        let mut inner_iter = AggregateIter::new(inner_tail, 2);
         assert_eq!(inner_iter.next(), Some(Ok(Value::Integer(1))));
         assert_eq!(inner_iter.next(), Some(Ok(Value::Integer(2))));
         assert!(inner_iter.next().is_none());
 
         // Decode second outer element, skipping past inner header + inner elements.
-        // inner_data starts at ":1\r\n:2\r\n:3\r\n"; inner elements consume 4+4=8 bytes.
+        // inner_tail starts at ":1\r\n:2\r\n:3\r\n"; inner elements consume 4+4=8 bytes.
         let inner_elems_consumed = 4 + 4;
-        let rest = &outer_data[inner_header_consumed + inner_elems_consumed..];
-        let (third, _) = Value::decode(rest).unwrap();
+        let rest = &outer_tail[inner_header_consumed + inner_elems_consumed..];
+        let (third, _) = Value::decode(rest).unwrap().complete().unwrap();
         assert_eq!(third, Value::Integer(3));
     }
 
     #[test]
     fn test_map() {
         let input = b"%2\r\n+key1\r\n:1\r\n+key2\r\n:2\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(n, 4); // header: % + '2' + \r\n
         match frame {
-            Value::Map { len, data } => {
+            Value::Map { len, tail } => {
                 assert_eq!(len, 2);
-                let mut iter = AggregateIter::new(data, 2 * len);
+                let mut iter = AggregateIter::new(tail, 2 * len);
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"key1"))));
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"key2"))));
@@ -589,12 +647,12 @@ mod tests {
     #[test]
     fn test_set() {
         let input = b"~3\r\n:1\r\n:2\r\n:3\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(n, 4);
         match frame {
-            Value::Set { len, data } => {
+            Value::Set { len, tail } => {
                 assert_eq!(len, 3);
-                let mut iter = AggregateIter::new(data, len);
+                let mut iter = AggregateIter::new(tail, len);
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(2))));
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(3))));
@@ -607,12 +665,12 @@ mod tests {
     #[test]
     fn test_push() {
         let input = b">3\r\n+subscribe\r\n+channel\r\n:1\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(n, 4);
         match frame {
-            Value::Push { len, data } => {
+            Value::Push { len, tail } => {
                 assert_eq!(len, 3);
-                let mut iter = AggregateIter::new(data, len);
+                let mut iter = AggregateIter::new(tail, len);
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"subscribe"))));
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"channel"))));
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
@@ -640,7 +698,7 @@ mod tests {
     fn test_double_inf() {
         assert_eq!(
             Value::decode(b",inf\r\n"),
-            Ok((Value::Double(f64::INFINITY), 6))
+            Ok(Frame::Complete(Value::Double(f64::INFINITY), 6))
         );
     }
 
@@ -648,7 +706,7 @@ mod tests {
     fn test_double_neg_inf() {
         assert_eq!(
             Value::decode(b",-inf\r\n"),
-            Ok((Value::Double(f64::NEG_INFINITY), 7))
+            Ok(Frame::Complete(Value::Double(f64::NEG_INFINITY), 7))
         );
     }
 
@@ -656,56 +714,80 @@ mod tests {
 
     #[test]
     fn test_resp2_null_bulk() {
-        assert_eq!(Value::decode(b"$-1\r\n"), Ok((Value::Null, 5)));
+        assert_eq!(
+            Value::decode(b"$-1\r\n"),
+            Ok(Frame::Complete(Value::Null, 5))
+        );
     }
 
     #[test]
     fn test_resp2_null_array() {
-        assert_eq!(Value::decode(b"*-1\r\n"), Ok((Value::Null, 5)));
+        assert_eq!(
+            Value::decode(b"*-1\r\n"),
+            Ok(Frame::Complete(Value::Null, 5))
+        );
     }
 
     // --- Streaming support ---
 
     #[test]
     fn test_streamed_string_header() {
-        assert_eq!(Value::decode(b"$?\r\n"), Ok((Value::StreamedString, 4)));
+        assert_eq!(
+            Value::decode(b"$?\r\n"),
+            Ok(Frame::Complete(Value::StreamedString, 4))
+        );
     }
 
     #[test]
     fn test_chunk() {
-        let (frame, n) = Value::decode(b";5\r\nhello\r\n").unwrap();
+        let (frame, n) = Value::decode(b";5\r\nhello\r\n")
+            .unwrap()
+            .complete()
+            .unwrap();
         assert_eq!(frame, Value::Chunk(b"hello"));
         assert_eq!(n, 11);
     }
 
     #[test]
     fn test_chunk_incomplete() {
-        assert_eq!(Value::decode(b";5\r\nhel"), Err(Resp3Error::Incomplete));
+        assert_eq!(Value::decode(b";5\r\nhel"), Ok(Frame::Incomplete));
     }
 
     #[test]
     fn test_end_of_stream() {
-        assert_eq!(Value::decode(b".\r\n"), Ok((Value::EndOfStream, 3)));
+        assert_eq!(
+            Value::decode(b".\r\n"),
+            Ok(Frame::Complete(Value::EndOfStream, 3))
+        );
     }
 
     #[test]
     fn test_end_of_stream_incomplete() {
-        assert_eq!(Value::decode(b"."), Err(Resp3Error::Incomplete));
+        assert_eq!(Value::decode(b"."), Ok(Frame::Incomplete));
     }
 
     #[test]
     fn test_streamed_array_header() {
-        assert_eq!(Value::decode(b"*?\r\n"), Ok((Value::StreamedArray, 4)));
+        assert_eq!(
+            Value::decode(b"*?\r\n"),
+            Ok(Frame::Complete(Value::StreamedArray, 4))
+        );
     }
 
     #[test]
     fn test_streamed_map_header() {
-        assert_eq!(Value::decode(b"%?\r\n"), Ok((Value::StreamedMap, 4)));
+        assert_eq!(
+            Value::decode(b"%?\r\n"),
+            Ok(Frame::Complete(Value::StreamedMap, 4))
+        );
     }
 
     #[test]
     fn test_streamed_set_header() {
-        assert_eq!(Value::decode(b"~?\r\n"), Ok((Value::StreamedSet, 4)));
+        assert_eq!(
+            Value::decode(b"~?\r\n"),
+            Ok(Frame::Complete(Value::StreamedSet, 4))
+        );
     }
 
     #[test]
@@ -716,19 +798,22 @@ mod tests {
         for i in 0..full.len() - 1 {
             assert_eq!(
                 Value::decode(&full[..i + 1]),
-                Err(Resp3Error::Incomplete),
+                Ok(Frame::Incomplete),
                 "expected Incomplete at offset {i}"
             );
         }
-        assert_eq!(Value::decode(full), Ok((Value::StreamedString, 4)));
+        assert_eq!(
+            Value::decode(full),
+            Ok(Frame::Complete(Value::StreamedString, 4))
+        );
     }
 
     #[test]
     fn test_bulk_len_overflow() {
-        // ;18446744073709551615\r\n
+        // ;18446744073709551615\r\n — length overflows usize, treated as Incomplete
         let input = b";18446744073709551615\r\n";
         let result = Value::decode(input);
-        assert_eq!(result, Err(Resp3Error::Incomplete));
+        assert_eq!(result, Ok(Frame::Incomplete));
     }
 
     // --- RESP3 Spec Examples ---
@@ -736,7 +821,7 @@ mod tests {
     #[test]
     fn test_spec_blob_string() {
         let input = b"$11\r\nhello world\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::BulkString(b"hello world"));
         assert_eq!(n, input.len());
     }
@@ -744,7 +829,7 @@ mod tests {
     #[test]
     fn test_spec_blob_string_empty() {
         let input = b"$0\r\n\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::BulkString(b""));
         assert_eq!(n, input.len());
     }
@@ -752,7 +837,7 @@ mod tests {
     #[test]
     fn test_spec_simple_string() {
         let input = b"+hello world\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::SimpleString(b"hello world"));
         assert_eq!(n, input.len());
     }
@@ -760,15 +845,18 @@ mod tests {
     #[test]
     fn test_spec_simple_error() {
         let input = b"-ERR this is the error description\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
-        assert_eq!(frame, Value::SimpleError(b"ERR this is the error description"));
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
+        assert_eq!(
+            frame,
+            Value::SimpleError(b"ERR this is the error description")
+        );
         assert_eq!(n, input.len());
     }
 
     #[test]
     fn test_spec_number() {
         let input = b":1234\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Integer(1234));
         assert_eq!(n, input.len());
     }
@@ -776,7 +864,7 @@ mod tests {
     #[test]
     fn test_spec_null() {
         let input = b"_\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Null);
         assert_eq!(n, input.len());
     }
@@ -784,7 +872,7 @@ mod tests {
     #[test]
     fn test_spec_double() {
         let input = b",1.23\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Double(1.23));
         assert_eq!(n, input.len());
     }
@@ -792,7 +880,7 @@ mod tests {
     #[test]
     fn test_spec_double_inf() {
         let input = b",inf\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Double(f64::INFINITY));
         assert_eq!(n, input.len());
     }
@@ -800,7 +888,7 @@ mod tests {
     #[test]
     fn test_spec_double_neg_inf() {
         let input = b",-inf\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Double(f64::NEG_INFINITY));
         assert_eq!(n, input.len());
     }
@@ -808,7 +896,7 @@ mod tests {
     #[test]
     fn test_spec_boolean_true() {
         let input = b"#t\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Boolean(true));
         assert_eq!(n, input.len());
     }
@@ -816,7 +904,7 @@ mod tests {
     #[test]
     fn test_spec_boolean_false() {
         let input = b"#f\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Boolean(false));
         assert_eq!(n, input.len());
     }
@@ -824,7 +912,7 @@ mod tests {
     #[test]
     fn test_spec_blob_error() {
         let input = b"!21\r\nSYNTAX invalid syntax\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::BulkError(b"SYNTAX invalid syntax"));
         assert_eq!(n, input.len());
     }
@@ -832,7 +920,7 @@ mod tests {
     #[test]
     fn test_spec_verbatim_string() {
         let input = b"=15\r\ntxt:Some string\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(
             frame,
             Value::VerbatimString {
@@ -846,7 +934,7 @@ mod tests {
     #[test]
     fn test_spec_big_number() {
         let input = b"(3492890328409238509324850943850943825024385\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(
             frame,
             Value::BigNumber(b"3492890328409238509324850943850943825024385")
@@ -857,12 +945,12 @@ mod tests {
     #[test]
     fn test_spec_array() {
         let input = b"*3\r\n:1\r\n:2\r\n:3\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(n, 4); // header only
         match frame {
-            Value::Array { len, data } => {
+            Value::Array { len, tail } => {
                 assert_eq!(len, 3);
-                let mut iter = AggregateIter::new(data, len);
+                let mut iter = AggregateIter::new(tail, len);
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(2))));
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(3))));
@@ -875,12 +963,12 @@ mod tests {
     #[test]
     fn test_spec_map() {
         let input = b"%2\r\n+first\r\n:1\r\n+second\r\n:2\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(n, 4);
         match frame {
-            Value::Map { len, data } => {
+            Value::Map { len, tail } => {
                 assert_eq!(len, 2);
-                let mut iter = AggregateIter::new(data, 2 * len);
+                let mut iter = AggregateIter::new(tail, 2 * len);
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"first"))));
                 assert_eq!(iter.next(), Some(Ok(Value::Integer(1))));
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"second"))));
@@ -894,12 +982,12 @@ mod tests {
     #[test]
     fn test_spec_set() {
         let input = b"~5\r\n+orange\r\n+apple\r\n#t\r\n:100\r\n:999\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(n, 4);
         match frame {
-            Value::Set { len, data } => {
+            Value::Set { len, tail } => {
                 assert_eq!(len, 5);
-                let mut iter = AggregateIter::new(data, len);
+                let mut iter = AggregateIter::new(tail, len);
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"orange"))));
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"apple"))));
                 assert_eq!(iter.next(), Some(Ok(Value::Boolean(true))));
@@ -914,12 +1002,12 @@ mod tests {
     #[test]
     fn test_spec_push() {
         let input = b">4\r\n+pubsub\r\n+message\r\n+somechannel\r\n+this is the message\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(n, 4);
         match frame {
-            Value::Push { len, data } => {
+            Value::Push { len, tail } => {
                 assert_eq!(len, 4);
-                let mut iter = AggregateIter::new(data, len);
+                let mut iter = AggregateIter::new(tail, len);
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"pubsub"))));
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"message"))));
                 assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"somechannel"))));
@@ -936,18 +1024,21 @@ mod tests {
     #[test]
     fn test_spec_attribute() {
         let input = b"|1\r\n+key-popularity\r\n%2\r\n$1\r\na\r\n,0.1923\r\n$1\r\nb\r\n,0.0012\r\n*2\r\n:2039123\r\n:9543892\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(n, 4);
         match frame {
-            Value::Attribute { len, data } => {
+            Value::Attribute { len, tail } => {
                 assert_eq!(len, 1);
-                let mut iter = AggregateIter::new(data, 2 * len);
-                assert_eq!(iter.next(), Some(Ok(Value::SimpleString(b"key-popularity"))));
+                let mut iter = AggregateIter::new(tail, 2 * len);
+                assert_eq!(
+                    iter.next(),
+                    Some(Ok(Value::SimpleString(b"key-popularity")))
+                );
                 let next = iter.next().unwrap().unwrap();
                 match next {
-                    Value::Map { len, data } => {
+                    Value::Map { len, tail } => {
                         assert_eq!(len, 2);
-                        let mut map_iter = AggregateIter::new(data, 2 * len);
+                        let mut map_iter = AggregateIter::new(tail, 2 * len);
                         assert_eq!(map_iter.next(), Some(Ok(Value::BulkString(b"a"))));
                         assert_eq!(map_iter.next(), Some(Ok(Value::Double(0.1923))));
                         assert_eq!(map_iter.next(), Some(Ok(Value::BulkString(b"b"))));
@@ -969,24 +1060,24 @@ mod tests {
     #[test]
     fn test_spec_streamed_string() {
         let input = b"$?\r\n;4\r\nHell\r\n;5\r\no wor\r\n;1\r\nd\r\n;0\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::StreamedString);
         assert_eq!(n, 4);
 
         let mut offset = n;
-        let (frame, n) = Value::decode(&input[offset..]).unwrap();
+        let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Chunk(b"Hell"));
         offset += n;
 
-        let (frame, n) = Value::decode(&input[offset..]).unwrap();
+        let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Chunk(b"o wor"));
         offset += n;
 
-        let (frame, n) = Value::decode(&input[offset..]).unwrap();
+        let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Chunk(b"d"));
         offset += n;
 
-        let (frame, n) = Value::decode(&input[offset..]).unwrap();
+        let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
         assert_eq!(frame, Value::EndOfStream);
         offset += n;
 
@@ -996,18 +1087,18 @@ mod tests {
     #[test]
     fn test_spec_streamed_array() {
         let input = b"*?\r\n:1\r\n:2\r\n:3\r\n.\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::StreamedArray);
         assert_eq!(n, 4);
 
         let mut offset = n;
         for i in 1..=3 {
-            let (frame, n) = Value::decode(&input[offset..]).unwrap();
+            let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
             assert_eq!(frame, Value::Integer(i));
             offset += n;
         }
 
-        let (frame, n) = Value::decode(&input[offset..]).unwrap();
+        let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
         assert_eq!(frame, Value::EndOfStream);
         offset += n;
 
@@ -1017,25 +1108,25 @@ mod tests {
     #[test]
     fn test_spec_streamed_map() {
         let input = b"%?\r\n+a\r\n:1\r\n+b\r\n:2\r\n.\r\n";
-        let (frame, n) = Value::decode(input).unwrap();
+        let (frame, n) = Value::decode(input).unwrap().complete().unwrap();
         assert_eq!(frame, Value::StreamedMap);
         assert_eq!(n, 4);
 
         let mut offset = n;
-        let (frame, n) = Value::decode(&input[offset..]).unwrap();
+        let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
         assert_eq!(frame, Value::SimpleString(b"a"));
         offset += n;
-        let (frame, n) = Value::decode(&input[offset..]).unwrap();
+        let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Integer(1));
         offset += n;
-        let (frame, n) = Value::decode(&input[offset..]).unwrap();
+        let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
         assert_eq!(frame, Value::SimpleString(b"b"));
         offset += n;
-        let (frame, n) = Value::decode(&input[offset..]).unwrap();
+        let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
         assert_eq!(frame, Value::Integer(2));
         offset += n;
 
-        let (frame, n) = Value::decode(&input[offset..]).unwrap();
+        let (frame, n) = Value::decode(&input[offset..]).unwrap().complete().unwrap();
         assert_eq!(frame, Value::EndOfStream);
         offset += n;
 

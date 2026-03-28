@@ -23,7 +23,7 @@ fn bench_cases(c: &mut Criterion) {
             b.iter(|| {
                 let mut offset = 0;
                 while offset < buf.len() {
-                    let (_, consumed) = Value::decode(&buf[offset..]).unwrap();
+                    let (_, consumed) = Value::decode(&buf[offset..]).unwrap().complete().unwrap();
                     offset += consumed;
                 }
             })

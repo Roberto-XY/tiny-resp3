@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tiny_resp3::{BumpArena, Tree, decode_tree, error::Resp3Error};
+use tiny_resp3::{BumpArena, Frame, Tree, decode_tree, error::Resp3Error};
 use tiny_resp3_fuzz::OwnedValue;
 
 // ---------------------------------------------------------------------------
@@ -79,7 +79,7 @@ fuzz_target!(|owned: OwnedValue| {
     let mut bump = BumpArena::new(&mut backing);
 
     match decode_tree(&bytes, &mut bump, 32) {
-        Ok((tree, consumed)) => {
+        Ok(Frame::Complete(tree, consumed)) => {
             assert_eq!(
                 consumed,
                 bytes.len(),
@@ -94,6 +94,9 @@ fuzz_target!(|owned: OwnedValue| {
                 roundtripped_bytes, bytes,
                 "Tree roundtrip mismatch\noriginal:   {bytes:?}\nroundtrip: {roundtripped_bytes:?}"
             );
+        }
+        Ok(Frame::Incomplete) => {
+            panic!("decode_tree returned Incomplete on valid input\nbytes={bytes:?}");
         }
         Err(Resp3Error::ArenaFull) => {} // Expected for dense trees
         Err(e) => {

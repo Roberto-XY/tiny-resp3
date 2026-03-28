@@ -11,7 +11,7 @@ pub mod arena;
 pub mod tree;
 
 pub use encode::{Write, encode};
-pub use types::{AggregateIter, Value};
+pub use types::{AggregateIter, Frame, Value};
 
 #[cfg(feature = "alloc")]
 pub use arena::BumpArena;

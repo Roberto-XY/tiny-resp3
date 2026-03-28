@@ -27,22 +27,25 @@ impl tiny_resp3::Write for VecWriter {
 // ---------------------------------------------------------------------------
 
 fn reencode(buf: &[u8], out: &mut Vec<u8>) -> usize {
-    let (v, header_consumed) = Value::decode(buf).expect("reencode: decode failed");
+    let (v, header_consumed) = Value::decode(buf)
+        .expect("reencode: decode failed")
+        .complete()
+        .expect("reencode: expected Complete, got Incomplete");
 
     let mut w = VecWriter(std::mem::take(out));
     tiny_resp3::encode(&v, &mut w).unwrap();
     *out = w.0;
 
-    let (data, child_count): (&[u8], usize) = match &v {
-        Value::Array { data, len } => (data, *len),
-        Value::Set { data, len } => (data, *len),
-        Value::Push { data, len } => (data, *len),
-        Value::Map { data, len } => (data, len * 2),
-        Value::Attribute { data, len } => (data, len * 2 + 1),
+    let (tail, child_count): (&[u8], usize) = match &v {
+        Value::Array { tail, len } => (tail, *len),
+        Value::Set { tail, len } => (tail, *len),
+        Value::Push { tail, len } => (tail, *len),
+        Value::Map { tail, len } => (tail, len * 2),
+        Value::Attribute { tail, len } => (tail, len * 2 + 1),
         _ => return header_consumed,
     };
 
-    let mut children_buf: &[u8] = data;
+    let mut children_buf: &[u8] = tail;
     let mut children_total = 0usize;
     for _ in 0..child_count {
         let child_consumed = reencode(children_buf, out);
@@ -62,7 +65,10 @@ fuzz_target!(|owned: OwnedValue| {
 
     // First verify decode succeeds on what we generated
     match Value::decode(&bytes) {
-        Ok(_) => {}
+        Ok(tiny_resp3::Frame::Complete(_, _)) => {}
+        Ok(tiny_resp3::Frame::Incomplete) => {
+            panic!("decode returned Incomplete on valid input\nbytes={bytes:?}")
+        }
         Err(e) => panic!("decode failed on valid input: {e:?}\nbytes={bytes:?}"),
     }
 

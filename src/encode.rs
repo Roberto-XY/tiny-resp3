@@ -210,7 +210,10 @@ mod tests {
     }
 
     fn roundtrip(input: &[u8]) {
-        let (value, _) = Value::decode(input).expect("decode failed");
+        let (value, _) = Value::decode(input)
+            .expect("decode failed")
+            .complete()
+            .expect("incomplete");
         let mut buf = Buf::new();
         encode(&value, &mut buf).expect("encode failed");
         assert_eq!(buf.as_bytes(), input, "roundtrip failed for {:?}", input);
@@ -289,7 +292,7 @@ mod tests {
     #[test]
     fn encode_array_header() {
         let value = Value::Array {
-            data: b":1\r\n",
+            tail: b":1\r\n",
             len: 1,
         };
         let mut buf = Buf::new();
