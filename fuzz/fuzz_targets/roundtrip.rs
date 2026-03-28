@@ -38,7 +38,7 @@ fn reencode(buf: &[u8], out: &mut Vec<u8>) -> usize {
         Value::Set { data, len } => (data, *len),
         Value::Push { data, len } => (data, *len),
         Value::Map { data, len } => (data, len * 2),
-        Value::Attribute { data, len } => (data, len * 2),
+        Value::Attribute { data, len } => (data, len * 2 + 1),
         _ => return header_consumed,
     };
 

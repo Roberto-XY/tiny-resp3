@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tiny_resp3::{BumpArena, Tree, decode_tree};
+use tiny_resp3::{BumpArena, Tree, decode_tree, error::Resp3Error};
 use tiny_resp3_fuzz::OwnedValue;
 
 // ---------------------------------------------------------------------------
@@ -95,10 +95,8 @@ fuzz_target!(|owned: OwnedValue| {
                 "Tree roundtrip mismatch\noriginal:   {bytes:?}\nroundtrip: {roundtripped_bytes:?}"
             );
         }
+        Err(Resp3Error::ArenaFull) => {} // Expected for dense trees
         Err(e) => {
-            // Because OwnedValue generator has a depth limit (MAX_DEPTH=4) and
-            // children limit (MAX_CHILDREN=8), it should usually fit in our
-            // 64KB arena and 32 depth limit.
             panic!("decode_tree failed on valid input: {e:?}\nbytes={bytes:?}");
         }
     }

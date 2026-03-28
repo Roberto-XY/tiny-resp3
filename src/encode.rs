@@ -77,8 +77,11 @@ pub fn encode<W: Write>(value: &Value<'_>, w: &mut W) -> Result<(), W::Error> {
             } else {
                 // Format as integer if no fractional part, else use manual approach
                 let int_part = *f as i64;
-                let frac = f - int_part as f64;
+                if f.is_sign_negative() && int_part == 0 {
+                    w.write_all(b"-")?;
+                }
                 write_i64(int_part, w)?;
+                let frac = f - int_part as f64;
                 if frac != 0.0 {
                     // Write up to 17 significant decimal digits for the fractional part
                     w.write_all(b".")?;
@@ -321,5 +324,12 @@ mod tests {
         encode(&Value::Integer(i64::MIN), &mut buf).unwrap();
         // i64::MIN = -9223372036854775808
         assert_eq!(buf.as_bytes(), b":-9223372036854775808\r\n");
+    }
+
+    #[test]
+    fn encode_double_negative_small() {
+        let mut buf = Buf::new();
+        encode(&Value::Double(-0.5), &mut buf).unwrap();
+        assert_eq!(buf.as_bytes(), b",-0.5\r\n");
     }
 }
