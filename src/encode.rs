@@ -6,37 +6,37 @@ pub trait Write {
     fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error>;
 }
 
-/// Writes an i64 as decimal ASCII into a stack buffer and calls write_all.
-fn write_i64<W: Write>(n: i64, w: &mut W) -> Result<(), W::Error> {
-    // Use a [u8; 20] stack buffer, fill from right to left
+/// Writes a u64 as decimal ASCII into a stack buffer and calls write_all.
+fn write_u64<W: Write>(mut n: u64, w: &mut W) -> Result<(), W::Error> {
     let mut buf = [0u8; 20];
     let mut pos = 20usize;
-    let negative = n < 0;
-    let mut val = if negative {
-        -(n as i128) as u64
-    } else {
-        n as u64
-    };
-    if val == 0 {
+    if n == 0 {
         pos -= 1;
         buf[pos] = b'0';
     } else {
-        while val > 0 {
+        while n > 0 {
             pos -= 1;
-            buf[pos] = b'0' + (val % 10) as u8;
-            val /= 10;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
         }
     }
-    if negative {
-        pos -= 1;
-        buf[pos] = b'-';
+    w.write_all(&buf[pos..])    
+}
+
+/// Writes an i64 as decimal ASCII into a stack buffer and calls write_all.
+fn write_i64<W: Write>(n: i64, w: &mut W) -> Result<(), W::Error> {
+    if n < 0 {
+        w.write_all(b"-")?;
+        // Use i128 to avoid overflow for i64::MIN
+        write_u64(-(n as i128) as u64, w)
+    } else {
+        write_u64(n as u64, w)
     }
-    w.write_all(&buf[pos..])
 }
 
 /// Writes a usize as decimal ASCII into a stack buffer.
 fn write_usize<W: Write>(n: usize, w: &mut W) -> Result<(), W::Error> {
-    write_i64(n as i64, w)
+    write_u64(n as u64, w)
 }
 
 /// Encodes a RESP3 `Value` to the given writer.
@@ -125,7 +125,8 @@ pub fn encode<W: Write>(value: &Value<'_>, w: &mut W) -> Result<(), W::Error> {
         Value::VerbatimString { encoding, data } => {
             // wire length = 3 (enc) + 1 (':') + data.len()
             w.write_all(b"=")?;
-            write_usize(4 + data.len(), w)?;
+            let total_len = data.len() as u64 + 4;
+            write_u64(total_len, w)?;
             w.write_all(b"\r\n")?;
             w.write_all(encoding.as_slice())?;
             w.write_all(b":")?;

@@ -95,14 +95,18 @@ fn parse_bulk(src: &[u8]) -> Result<(&[u8], usize), Resp3Error> {
     let len_line = find_line(&src[1..])?;
     let n = parse_len(len_line)?;
     let header_end = 1 + len_line.len() + 2; // type byte + len digits + CRLF
-    let data_end = header_end + n;
-    if src.len() < data_end + 2 {
+    let total_end = header_end
+        .checked_add(n)
+        .and_then(|h| h.checked_add(2))
+        .ok_or(Resp3Error::Incomplete)?;
+    if src.len() < total_end {
         return Err(Resp3Error::Incomplete);
     }
+    let data_end = header_end + n;
     if &src[data_end..data_end + 2] != b"\r\n" {
         return Err(Resp3Error::InvalidProtocol("missing trailing CRLF in bulk"));
     }
-    Ok((&src[header_end..data_end], data_end + 2))
+    Ok((&src[header_end..data_end], total_end))
 }
 
 fn validate_double_bytes(s: &str) -> Result<(), Resp3Error> {
@@ -712,5 +716,13 @@ mod tests {
             );
         }
         assert_eq!(Value::decode(full), Ok((Value::StreamedString, 4)));
+    }
+
+    #[test]
+    fn test_bulk_len_overflow() {
+        // ;18446744073709551615\r\n
+        let input = b";18446744073709551615\r\n";
+        let result = Value::decode(input);
+        assert_eq!(result, Err(Resp3Error::Incomplete));
     }
 }
