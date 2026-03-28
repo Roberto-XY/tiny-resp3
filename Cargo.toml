@@ -18,6 +18,9 @@ std = ["alloc"]
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
+testcontainers = "0.27.2"
+testcontainers-modules = { version = "0.15.0", features = ["redis"] }
+tokio = { version = "1", features = ["full"] }
 
 [[bench]]
 name = "decode"
