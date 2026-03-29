@@ -475,4 +475,193 @@ mod tests {
             Resp3Error::InvalidProtocol("missing big number digits")
         );
     }
+
+    #[test]
+    fn test_parser_error_paths() {
+        // Unknown byte
+        assert!(matches!(
+            Parser::new(b"Z\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("unknown type byte"))
+        ));
+
+        // Incomplete
+        assert_eq!(Parser::new(b"").next_token().unwrap(), Frame::Incomplete);
+        assert_eq!(Parser::new(b":1").next_token().unwrap(), Frame::Incomplete);
+        assert_eq!(
+            Parser::new(b":1\r").next_token().unwrap(),
+            Frame::Incomplete
+        );
+        assert_eq!(
+            Parser::new(b"$1\r\n").next_token().unwrap(),
+            Frame::Incomplete
+        );
+        assert_eq!(Parser::new(b"(\r").next_token().unwrap(), Frame::Incomplete);
+        assert_eq!(Parser::new(b":").next_token().unwrap(), Frame::Incomplete);
+        assert_eq!(Parser::new(b"*1").next_token().unwrap(), Frame::Incomplete);
+        assert_eq!(Parser::new(b"#t").next_token().unwrap(), Frame::Incomplete);
+        assert_eq!(Parser::new(b"_\r").next_token().unwrap(), Frame::Incomplete);
+        assert_eq!(Parser::new(b".\r").next_token().unwrap(), Frame::Incomplete);
+
+        // Positive sign in integer
+        assert_eq!(
+            Parser::new(b":+42\r\n").next_token().unwrap(),
+            Frame::Complete(Token::Integer(42), 6)
+        );
+
+        // Null aggregates
+        assert_eq!(
+            Parser::new(b"*-1\r\n").next_token().unwrap(),
+            Frame::Complete(Token::Null, 5)
+        );
+        assert_eq!(
+            Parser::new(b"%-1\r\n").next_token().unwrap(),
+            Frame::Complete(Token::Null, 5)
+        );
+        assert_eq!(
+            Parser::new(b"~-1\r\n").next_token().unwrap(),
+            Frame::Complete(Token::Null, 5)
+        );
+
+        // Integer overflow
+        assert!(matches!(
+            Parser::new(b":9223372036854775808\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("integer overflow"))
+        ));
+        assert!(matches!(
+            Parser::new(b":-9223372036854775809\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("integer overflow"))
+        ));
+
+        // Invalid integer character
+        assert!(matches!(
+            Parser::new(b":1a\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("invalid character in integer"))
+        ));
+
+        assert_eq!(Parser::new(b"*1\r").next_token().unwrap(), Frame::Incomplete);
+        assert_eq!(Parser::new(b"$1").next_token().unwrap(), Frame::Incomplete);
+        assert_eq!(Parser::new(b"=1").next_token().unwrap(), Frame::Incomplete);
+        assert_eq!(Parser::new(b",1.2").next_token().unwrap(), Frame::Incomplete);
+
+        // Verbatim cannot be streamed or null
+        assert!(matches!(
+            Parser::new(b"=?\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol(
+                "verbatim string cannot be null or streamed"
+            ))
+        ));
+        assert!(matches!(
+            Parser::new(b"=-1\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol(
+                "verbatim string cannot be null or streamed"
+            ))
+        ));
+
+        // Bulk length overflow
+        assert!(matches!(
+            Parser::new(b"$18446744073709551615\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("bulk length overflow"))
+        ));
+
+        // Missing newline after CR
+        assert!(matches!(
+            Parser::new(b":1\rX").next_token(),
+            Err(Resp3Error::InvalidProtocol(
+                "missing newline after carriage return"
+            ))
+        ));
+        assert!(matches!(
+            Parser::new(b"*1\rX").next_token(),
+            Err(Resp3Error::InvalidProtocol(
+                "missing newline after carriage return"
+            ))
+        ));
+
+        // Length overflow
+        assert!(matches!(
+            Parser::new(b"*18446744073709551616\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("length overflow"))
+        ));
+
+        // Invalid length character
+        assert!(matches!(
+            Parser::new(b"*1a\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("invalid character in length"))
+        ));
+
+        // Malformed big number
+        assert!(matches!(
+            Parser::new(b"(12a\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("invalid big number digit"))
+        ));
+
+        // Bulk missing trailing CRLF
+        assert!(matches!(
+            Parser::new(b"$1\r\nA\rX").next_token(),
+            Err(Resp3Error::InvalidProtocol("missing bulk trailing CRLF"))
+        ));
+
+        // Verbatim malformed
+        assert!(matches!(
+            Parser::new(b"=3\r\ntxt\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("malformed verbatim string"))
+        ));
+        assert!(matches!(
+            Parser::new(b"=4\r\ntxtA\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("malformed verbatim string"))
+        ));
+
+        // Double errors
+        assert!(matches!(
+            Parser::new(b",invalid\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("failed to parse double"))
+        ));
+        assert!(matches!(
+            Parser::new(b",.5\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("invalid double format"))
+        ));
+        assert!(matches!(
+            Parser::new(b",-.5\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("invalid double format"))
+        ));
+        // Non-UTF8 double
+        assert!(matches!(
+            Parser::new(b",\xff\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("non-UTF8 double"))
+        ));
+
+        // Boolean errors
+        assert!(matches!(
+            Parser::new(b"#x\r\n").next_token(),
+            Err(Resp3Error::InvalidProtocol("invalid boolean value"))
+        ));
+        assert!(matches!(
+            Parser::new(b"#t\rX").next_token(),
+            Err(Resp3Error::InvalidProtocol("malformed boolean"))
+        ));
+
+        // Null errors
+        assert!(matches!(
+            Parser::new(b"_\rX").next_token(),
+            Err(Resp3Error::InvalidProtocol("malformed null"))
+        ));
+
+        // EOS errors
+        assert!(matches!(
+            Parser::new(b".\rX").next_token(),
+            Err(Resp3Error::InvalidProtocol("malformed end of stream"))
+        ));
+    }
+
+    #[test]
+    fn test_double_inf_variants() {
+        assert_eq!(
+            Parser::new(b",inf\r\n").next_token().unwrap(),
+            Frame::Complete(Token::Double(f64::INFINITY), 6)
+        );
+        assert_eq!(
+            Parser::new(b",-inf\r\n").next_token().unwrap(),
+            Frame::Complete(Token::Double(f64::NEG_INFINITY), 7)
+        );
+    }
 }

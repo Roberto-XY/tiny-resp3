@@ -199,6 +199,14 @@ mod tests {
     }
 
     #[test]
+    fn encode_overflow_buf() {
+        let mut buf = Buf::new();
+        let data = [0u8; 300];
+        let val = Value::BulkString(&data);
+        assert!(encode(&val, &mut buf).is_err());
+    }
+
+    #[test]
     fn rt_simple_string() {
         roundtrip(b"+OK\r\n");
     }
@@ -313,6 +321,60 @@ mod tests {
         let mut buf = Buf::new();
         encode(&Value::Double(-0.5), &mut buf).unwrap();
         assert_eq!(buf.as_bytes(), b",-0.5\r\n");
+    }
+
+    #[test]
+    fn encode_double_nan() {
+        let mut buf = Buf::new();
+        encode(&Value::Double(f64::NAN), &mut buf).unwrap();
+        assert_eq!(buf.as_bytes(), b",nan\r\n");
+    }
+
+    #[test]
+    fn encode_aggregate_headers() {
+        let cases = [
+            (Value::Map { tail: b"", len: 2 }, b"%2\r\n"),
+            (Value::Set { tail: b"", len: 3 }, b"~3\r\n"),
+            (Value::Attribute { tail: b"", len: 1 }, b"|1\r\n"),
+            (Value::Push { tail: b"", len: 4 }, b">4\r\n"),
+        ];
+        for (val, expected) in cases {
+            let mut buf = Buf::new();
+            encode(&val, &mut buf).unwrap();
+            assert_eq!(buf.as_bytes(), expected);
+        }
+    }
+
+    #[test]
+    fn encode_empty_chunk() {
+        let mut buf = Buf::new();
+        encode(&Value::Chunk(b""), &mut buf).unwrap();
+        assert_eq!(buf.as_bytes(), b";0\r\n");
+    }
+
+    #[test]
+    fn encode_overflow() {
+        struct SmallBuf {
+            data: [u8; 2],
+            len: usize,
+        }
+        impl Write for SmallBuf {
+            type Error = ();
+            fn write_all(&mut self, buf: &[u8]) -> Result<(), ()> {
+                let end = self.len + buf.len();
+                if end > self.data.len() {
+                    return Err(());
+                }
+                self.len = end;
+                Ok(())
+            }
+        }
+        let mut buf = SmallBuf {
+            data: [0; 2],
+            len: 0,
+        };
+        // Trying to encode "+OK\r\n" into 2 bytes should fail.
+        assert!(encode(&Value::SimpleString(b"OK"), &mut buf).is_err());
     }
 
     // Redis ZSCORE / ZINCRBY return RESP3 double types with fractional values.

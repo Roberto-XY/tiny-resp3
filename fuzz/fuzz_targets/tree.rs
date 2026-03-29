@@ -3,7 +3,7 @@
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use tiny_resp3::{BumpArena, Frame, decode_tree};
-use tiny_resp3_fuzz::{tree_to_owned, OwnedValue};
+use tiny_resp3_fuzz::{OwnedValue, tree_to_owned};
 
 fuzz_target!(|data: &[u8]| {
     // 1. Unstructured fuzzing (current behavior)
@@ -25,17 +25,20 @@ fuzz_target!(|data: &[u8]| {
     let mut u2 = Unstructured::new(data);
     if let Ok(owned) = <OwnedValue as Arbitrary>::arbitrary(&mut u2) {
         let bytes = owned.to_bytes();
-        
+
         // Use a generous arena and depth for the structured case
         let mut backing = vec![0u8; 65536];
         let mut bump = BumpArena::new(&mut backing);
-        
+
         match decode_tree(&bytes, &mut bump, 32) {
             Ok(Frame::Complete(tree, consumed)) => {
                 assert_eq!(consumed, bytes.len());
                 let roundtripped = tree_to_owned(&tree);
                 let round_bytes = roundtripped.to_bytes();
-                assert_eq!(round_bytes, bytes, "Tree roundtrip mismatch in structured decode_tree fuzz");
+                assert_eq!(
+                    round_bytes, bytes,
+                    "Tree roundtrip mismatch in structured decode_tree fuzz"
+                );
             }
             Ok(Frame::Incomplete) => {
                 panic!("decode_tree returned Incomplete on valid OwnedValue bytes");

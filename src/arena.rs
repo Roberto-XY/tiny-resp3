@@ -267,4 +267,24 @@ mod tests {
         let _ = arena.alloc_slice_uninit::<u8>(1).unwrap();
         assert_eq!(arena.used(), 9);
     }
+
+    #[test]
+    fn test_offset_overflow() {
+        let mut backing = [0u8; 64];
+        let mut arena = BumpArena::new(&mut backing);
+        arena.offset = usize::MAX - 1;
+        // align_of::<u64>() is 8. aligned would be usize::MAX + something which overflows.
+        assert_eq!(
+            arena.alloc_slice_uninit::<u64>(1).unwrap_err(),
+            Resp3Error::ArenaFull
+        );
+    }
+
+    #[test]
+    fn test_alloc_one_fail() {
+        let mut backing = [0u8; 1];
+        let mut arena = BumpArena::new(&mut backing);
+        // u64 needs 8 bytes, backing has 1.
+        assert_eq!(arena.alloc_one::<u64>().unwrap_err(), Resp3Error::ArenaFull);
+    }
 }

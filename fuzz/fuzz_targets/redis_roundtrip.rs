@@ -9,7 +9,7 @@ use std::time::Duration;
 use libfuzzer_sys::fuzz_target;
 use testcontainers::GenericImage;
 use testcontainers::runners::AsyncRunner;
-use tiny_resp3_fuzz::{full_consumed, reencode, OwnedValue};
+use tiny_resp3_fuzz::{OwnedValue, full_consumed, reencode};
 
 // ─── Static container state ───────────────────────────────────────────────────
 

@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use tiny_resp3::types::Value;
-use tiny_resp3_fuzz::{reencode, OwnedValue};
+use tiny_resp3_fuzz::{OwnedValue, reencode};
 
 // ---------------------------------------------------------------------------
 // Fuzz target

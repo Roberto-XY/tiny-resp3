@@ -15,7 +15,7 @@ fuzz_target!(|data: &[u8]| {
     let mut u = Unstructured::new(data);
     if let Ok(owned) = <OwnedValue as Arbitrary>::arbitrary(&mut u) {
         let bytes = owned.to_bytes();
-        
+
         // Verify that the bytes we generated form a complete frame.
         // We use full_consumed because Value::decode only consumes headers for aggregates.
         match tiny_resp3_fuzz::full_consumed(&bytes) {
@@ -23,10 +23,16 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(n, bytes.len(), "full_consumed did not match bytes.len()");
             }
             Ok(None) => {
-                panic!("full_consumed returned Incomplete on valid OwnedValue bytes: {:?}", bytes);
+                panic!(
+                    "full_consumed returned Incomplete on valid OwnedValue bytes: {:?}",
+                    bytes
+                );
             }
             Err(e) => {
-                panic!("full_consumed failed on valid OwnedValue: {:?}\nBytes: {:?}", e, bytes);
+                panic!(
+                    "full_consumed failed on valid OwnedValue: {:?}\nBytes: {:?}",
+                    e, bytes
+                );
             }
         }
     }

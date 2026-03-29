@@ -82,30 +82,24 @@ fn decode_tree_inner<'src, 'bump>(
             Ok(Tree::Attribute { attribs, inner })
         }
         // Leaf tokens: convert back to Value for the Leaf variant.
-        t => {
-            let val = match t {
-                Token::SimpleString(s) => Value::SimpleString(s),
-                Token::SimpleError(s) => Value::SimpleError(s),
-                Token::Integer(i) => Value::Integer(i),
-                Token::BulkString(b) => Value::BulkString(b),
-                Token::Null => Value::Null,
-                Token::Boolean(b) => Value::Boolean(b),
-                Token::Double(d) => Value::Double(d),
-                Token::BigNumber(b) => Value::BigNumber(b),
-                Token::BulkError(b) => Value::BulkError(b),
-                Token::VerbatimString { encoding, data } => {
-                    Value::VerbatimString { encoding, data }
-                }
-                Token::StreamedStringStart => Value::StreamedString,
-                Token::StreamedArrayStart => Value::StreamedArray,
-                Token::StreamedMapStart => Value::StreamedMap,
-                Token::StreamedSetStart => Value::StreamedSet,
-                Token::Chunk(b) => Value::Chunk(b),
-                Token::EndOfStream => Value::EndOfStream,
-                _ => unreachable!("aggregate start tokens handled above"),
-            };
-            Ok(Tree::Leaf(val))
+        Token::SimpleString(s) => Ok(Tree::Leaf(Value::SimpleString(s))),
+        Token::SimpleError(s) => Ok(Tree::Leaf(Value::SimpleError(s))),
+        Token::Integer(i) => Ok(Tree::Leaf(Value::Integer(i))),
+        Token::BulkString(b) => Ok(Tree::Leaf(Value::BulkString(b))),
+        Token::Null => Ok(Tree::Leaf(Value::Null)),
+        Token::Boolean(b) => Ok(Tree::Leaf(Value::Boolean(b))),
+        Token::Double(d) => Ok(Tree::Leaf(Value::Double(d))),
+        Token::BigNumber(b) => Ok(Tree::Leaf(Value::BigNumber(b))),
+        Token::BulkError(b) => Ok(Tree::Leaf(Value::BulkError(b))),
+        Token::VerbatimString { encoding, data } => {
+            Ok(Tree::Leaf(Value::VerbatimString { encoding, data }))
         }
+        Token::StreamedStringStart => Ok(Tree::Leaf(Value::StreamedString)),
+        Token::StreamedArrayStart => Ok(Tree::Leaf(Value::StreamedArray)),
+        Token::StreamedMapStart => Ok(Tree::Leaf(Value::StreamedMap)),
+        Token::StreamedSetStart => Ok(Tree::Leaf(Value::StreamedSet)),
+        Token::Chunk(b) => Ok(Tree::Leaf(Value::Chunk(b))),
+        Token::EndOfStream => Ok(Tree::Leaf(Value::EndOfStream)),
     }
 }
 
@@ -420,5 +414,82 @@ mod tests {
         fn assert_sync<T: Sync>() {}
         assert_send::<Tree<'static, 'static>>();
         assert_sync::<Tree<'static, 'static>>();
+    }
+
+    #[test]
+    fn test_all_leaf_variants() {
+        let cases: &[(&[u8], Tree<'_, '_>)] = &[
+            (b"-ERR\r\n", Tree::Leaf(Value::SimpleError(b"ERR"))),
+            (b"$5\r\nhello\r\n", Tree::Leaf(Value::BulkString(b"hello"))),
+            (b"_\r\n", Tree::Leaf(Value::Null)),
+            (b"#t\r\n", Tree::Leaf(Value::Boolean(true))),
+            (b",1.23\r\n", Tree::Leaf(Value::Double(1.23))),
+            (b"(123\r\n", Tree::Leaf(Value::BigNumber(b"123"))),
+            (b"!5\r\nerror\r\n", Tree::Leaf(Value::BulkError(b"error"))),
+            (
+                b"=7\r\ntxt:abc\r\n",
+                Tree::Leaf(Value::VerbatimString {
+                    encoding: b"txt",
+                    data: b"abc",
+                }),
+            ),
+            (b"$?\r\n", Tree::Leaf(Value::StreamedString)),
+            (b"*?\r\n", Tree::Leaf(Value::StreamedArray)),
+            (b"%?\r\n", Tree::Leaf(Value::StreamedMap)),
+            (b"~?\r\n", Tree::Leaf(Value::StreamedSet)),
+            (b";5\r\nchunk\r\n", Tree::Leaf(Value::Chunk(b"chunk"))),
+            (b".\r\n", Tree::Leaf(Value::EndOfStream)),
+        ];
+        let mut backing = [0u8; 1024];
+        for (src, expected) in cases {
+            let mut bump = BumpArena::new(&mut backing);
+            let (tree, _) = decode_tree(src, &mut bump, 8).unwrap().complete().unwrap();
+            match (tree, expected) {
+                (Tree::Leaf(v1), Tree::Leaf(v2)) => assert_eq!(&v1, v2),
+                _ => panic!("Expected Leaf for {:?}", src),
+            }
+        }
+    }
+
+    #[test]
+    fn test_map_depth_limit() {
+        let mut backing = [0u8; 1024];
+        let mut bump = BumpArena::new(&mut backing);
+        let src = b"%1\r\n+key\r\n+val\r\n";
+        let err = decode_tree(src, &mut bump, 0).unwrap_err();
+        assert_eq!(err, Resp3Error::DepthLimitExceeded);
+    }
+
+    #[test]
+    fn test_attribute_depth_limit() {
+        let mut backing = [0u8; 1024];
+        let mut bump = BumpArena::new(&mut backing);
+        // Attribute header |1\r\n
+        let src = b"|1\r\n+key\r\n+val\r\n+payload\r\n";
+        let err = decode_tree(src, &mut bump, 0).unwrap_err();
+        assert_eq!(err, Resp3Error::DepthLimitExceeded);
+    }
+
+    #[test]
+    fn test_arena_full_map() {
+        let mut backing = [0u8; 1];
+        let mut bump = BumpArena::new(&mut backing);
+        let src = b"%1\r\n+key\r\n+val\r\n";
+        assert_eq!(
+            decode_tree(src, &mut bump, 8).unwrap_err(),
+            Resp3Error::ArenaFull
+        );
+    }
+
+    #[test]
+    fn test_arena_full_attribute() {
+        let mut backing = [0u8; 1];
+        let mut bump = BumpArena::new(&mut backing);
+        // Attribute requires some space for pairs slice.
+        let src = b"|1\r\n+ttl\r\n:100\r\n+payload\r\n";
+        assert_eq!(
+            decode_tree(src, &mut bump, 8).unwrap_err(),
+            Resp3Error::ArenaFull
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use tiny_resp3::{BumpArena, Frame, decode_tree, error::Resp3Error};
-use tiny_resp3_fuzz::{tree_to_owned, OwnedValue};
+use tiny_resp3_fuzz::{OwnedValue, tree_to_owned};
 
 // ---------------------------------------------------------------------------
 // Fuzz target
