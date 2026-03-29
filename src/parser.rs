@@ -61,7 +61,27 @@ impl<'a> Parser<'a> {
             // Simple types: still need to find CRLF, but we do it once.
             b'+' => self.read_line().map(|f| f.map(Token::SimpleString)),
             b'-' => self.read_line().map(|f| f.map(Token::SimpleError)),
-            b'(' => self.read_line().map(|f| f.map(Token::BigNumber)),
+            b'(' => self.read_line().and_then(|f| match f {
+                Frame::Complete(line, n) => {
+                    if line.is_empty() {
+                        return Err(Resp3Error::InvalidProtocol("empty big number"));
+                    }
+                    let mut start = 0;
+                    if line[0] == b'+' || line[0] == b'-' {
+                        start = 1;
+                    }
+                    if start == line.len() {
+                        return Err(Resp3Error::InvalidProtocol("missing big number digits"));
+                    }
+                    for &b in &line[start..] {
+                        if !b.is_ascii_digit() {
+                            return Err(Resp3Error::InvalidProtocol("invalid big number digit"));
+                        }
+                    }
+                    Ok(Frame::Complete(Token::BigNumber(line), n))
+                }
+                Frame::Incomplete => Ok(Frame::Incomplete),
+            }),
 
             // Integers and Length-prefixed types: Surgical Single Pass
             b':' => self.read_int().map(|f| f.map(Token::Integer)),
@@ -106,8 +126,9 @@ impl<'a> Parser<'a> {
         let mut i = 1;
         let mut val = 0i128;
         let mut neg = false;
+        let mut has_digits = false;
 
-        if src.len() < 4 {
+        if src.len() < 2 {
             return Ok(Frame::Incomplete);
         }
         if src[1] == b'-' {
@@ -121,12 +142,16 @@ impl<'a> Parser<'a> {
             match src[i] {
                 b'0'..=b'9' => {
                     val = val * 10 + (src[i] - b'0') as i128;
+                    has_digits = true;
                     // Check bounds for i64
                     if (!neg && val > i64::MAX as i128) || (neg && val > (-(i64::MIN as i128))) {
                         return Err(Resp3Error::InvalidProtocol("integer overflow"));
                     }
                 }
                 b'\r' => {
+                    if !has_digits {
+                        return Err(Resp3Error::InvalidProtocol("missing integer digits"));
+                    }
                     if i + 1 < src.len() {
                         if src[i + 1] == b'\n' {
                             let final_val = if neg { -(val) } else { val } as i64;
@@ -150,6 +175,7 @@ impl<'a> Parser<'a> {
         let src = self.remaining();
         let mut i = 1;
         let mut val = 0usize;
+        let mut has_digits = false;
 
         while i < src.len() {
             match src[i] {
@@ -158,8 +184,12 @@ impl<'a> Parser<'a> {
                         .checked_mul(10)
                         .and_then(|v| v.checked_add((src[i] - b'0') as usize))
                         .ok_or(Resp3Error::InvalidProtocol("length overflow"))?;
+                    has_digits = true;
                 }
                 b'\r' => {
+                    if !has_digits {
+                        return Err(Resp3Error::InvalidProtocol("missing length digits"));
+                    }
                     if i + 1 < src.len() {
                         if src[i + 1] == b'\n' {
                             return Ok(Frame::Complete(val, i + 2));
@@ -269,7 +299,7 @@ impl<'a> Parser<'a> {
                 if s == "-inf" {
                     return Ok(Frame::Complete(Token::Double(f64::NEG_INFINITY), n));
                 }
-                if s.starts_with('.') || s.starts_with("-.") {
+                if s.starts_with('.') || s.starts_with("-.") || s.starts_with("+.") {
                     return Err(Resp3Error::InvalidProtocol("invalid double format"));
                 }
                 let val = s
@@ -399,6 +429,50 @@ mod tests {
         assert_eq!(
             p.next_token().unwrap(),
             Frame::Complete(Token::Chunk(&[]), 4)
+        );
+    }
+
+    #[test]
+    fn test_reject_empty_digits() {
+        let src = b":\r\n";
+        let mut p = Parser::new(src);
+        assert_eq!(
+            p.next_token().unwrap_err(),
+            Resp3Error::InvalidProtocol("missing integer digits")
+        );
+
+        let src = b"$\r\n";
+        let mut p = Parser::new(src);
+        assert_eq!(
+            p.next_token().unwrap_err(),
+            Resp3Error::InvalidProtocol("missing length digits")
+        );
+    }
+
+    #[test]
+    fn test_reject_plus_leading_dot_double() {
+        let src = b",+.5\r\n";
+        let mut p = Parser::new(src);
+        assert_eq!(
+            p.next_token().unwrap_err(),
+            Resp3Error::InvalidProtocol("invalid double format")
+        );
+    }
+
+    #[test]
+    fn test_reject_empty_big_number() {
+        let src = b"(\r\n";
+        let mut p = Parser::new(src);
+        assert_eq!(
+            p.next_token().unwrap_err(),
+            Resp3Error::InvalidProtocol("empty big number")
+        );
+
+        let src = b"(+\r\n";
+        let mut p = Parser::new(src);
+        assert_eq!(
+            p.next_token().unwrap_err(),
+            Resp3Error::InvalidProtocol("missing big number digits")
         );
     }
 }

@@ -17,7 +17,10 @@ impl OwnedDouble {
         match self {
             OwnedDouble::PosInf => b",inf\r\n".to_vec(),
             OwnedDouble::NegInf => b",-inf\r\n".to_vec(),
-            OwnedDouble::Whole(n) => format!(",{n}\r\n").into_bytes(),
+            OwnedDouble::Whole(n) => {
+                let mut buf = ryu::Buffer::new();
+                format!(",{}\r\n", buf.format_finite(*n as f64)).into_bytes()
+            }
         }
     }
 }

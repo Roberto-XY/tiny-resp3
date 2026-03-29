@@ -2093,6 +2093,7 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "libfuzzer-sys",
+ "ryu",
  "testcontainers",
  "tiny-resp3",
  "tokio",
