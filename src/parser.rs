@@ -287,4 +287,29 @@ mod tests {
         assert_eq!(p.next().unwrap(), Frame::Complete(Token::Integer(1), 4));
         assert_eq!(p.next().unwrap(), Frame::Complete(Token::Integer(2), 4));
     }
+
+    #[test]
+    fn test_fuzzer_regressions() {
+        // 1. i64::MIN parsing
+        let src = b":-9223372036854775808\r\n";
+        let mut p = Parser::new(src);
+        assert_eq!(p.next().unwrap(), Frame::Complete(Token::Integer(i64::MIN), 23));
+
+        // 2. Bulk length overflow
+        // Use a very large length that would overflow header_len + len + 2
+        let src = b"$18446744073709551610\r\n";
+        let mut p = Parser::new(src);
+        assert!(matches!(p.next(), Err(Resp3Error::InvalidProtocol("bulk length overflow"))));
+
+        // 3. Verbatim invalid types (null/streamed)
+        // Verbatim null: =-1\r\n
+        let src = b"=-1\r\n";
+        let mut p = Parser::new(src);
+        assert!(matches!(p.next(), Err(Resp3Error::InvalidProtocol("verbatim string cannot be null or streamed"))));
+        
+        // 4. Streamed terminator ;0\r\n
+        let src = b";0\r\n";
+        let mut p = Parser::new(src);
+        assert_eq!(p.next().unwrap(), Frame::Complete(Token::Chunk(&[]), 4));
+    }
 }
