@@ -2081,6 +2081,7 @@ name = "tiny-resp3"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "ryu",
  "testcontainers",
  "testcontainers-modules",
  "tokio",

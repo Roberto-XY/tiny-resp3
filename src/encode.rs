@@ -74,35 +74,11 @@ pub fn encode<W: Write>(value: &Value<'_>, w: &mut W) -> Result<(), W::Error> {
                 w.write_all(b"inf")?;
             } else if f.is_infinite() && f.is_sign_negative() {
                 w.write_all(b"-inf")?;
+            } else if f.is_nan() {
+                w.write_all(b"nan")?;
             } else {
-                // Format as integer if no fractional part, else use manual approach
-                let int_part = *f as i64;
-                if f.is_sign_negative() && int_part == 0 {
-                    w.write_all(b"-")?;
-                }
-                write_i64(int_part, w)?;
-                let frac = f - int_part as f64;
-                if frac != 0.0 {
-                    // Write up to 17 significant decimal digits for the fractional part
-                    w.write_all(b".")?;
-                    let mut rem = if frac < 0.0 { -frac } else { frac };
-                    let mut digits = [0u8; 17];
-                    let mut len = 0usize;
-                    while rem > 0.0 && len < 17 {
-                        rem *= 10.0;
-                        let d = rem as u8;
-                        digits[len] = b'0' + d;
-                        rem -= d as f64;
-                        len += 1;
-                    }
-                    // Trim trailing zeros
-                    while len > 0 && digits[len - 1] == b'0' {
-                        len -= 1;
-                    }
-                    if len > 0 {
-                        w.write_all(&digits[..len])?;
-                    }
-                }
+                let mut buf = ryu::Buffer::new();
+                w.write_all(buf.format_finite(*f).as_bytes())?;
             }
             w.write_all(b"\r\n")
         }
@@ -337,5 +313,38 @@ mod tests {
         let mut buf = Buf::new();
         encode(&Value::Double(-0.5), &mut buf).unwrap();
         assert_eq!(buf.as_bytes(), b",-0.5\r\n");
+    }
+
+    // Redis ZSCORE / ZINCRBY return RESP3 double types with fractional values.
+    // These roundtrip tests capture the bug where the manual digit-extraction
+    // loop produces extra digits for non-exact f64 representations.
+    #[test]
+    fn rt_double_one_point_one() {
+        roundtrip(b",1.1\r\n");
+    }
+
+    #[test]
+    fn rt_double_three_point_fourteen() {
+        roundtrip(b",3.14\r\n");
+    }
+
+    // Redis may return doubles in scientific notation (e.g. very large ZADD
+    // scores formatted via C's %.17g).  The decoder must accept them, and the
+    // encoder must produce the canonical ryu form (no '+' in exponent).
+    #[test]
+    fn rt_double_scientific_notation() {
+        roundtrip(b",1e20\r\n");
+    }
+
+    // The decoder must also accept the '+'-signed exponent form that Redis
+    // emits via C's %.17g (e.g. "1e+20").  After decode→encode it normalises
+    // to the ryu canonical form without the '+'.
+    #[test]
+    fn decode_double_scientific_notation_with_plus() {
+        let (value, _) = Value::decode(b",1e+20\r\n")
+            .expect("decode failed")
+            .complete()
+            .expect("incomplete");
+        assert_eq!(value, Value::Double(1e20_f64));
     }
 }

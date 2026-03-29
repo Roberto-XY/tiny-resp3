@@ -269,7 +269,7 @@ impl<'a> Parser<'a> {
                 if s == "-inf" {
                     return Ok(Frame::Complete(Token::Double(f64::NEG_INFINITY), n));
                 }
-                if s.contains(['e', 'E']) || s.starts_with('.') || s.starts_with("-.") {
+                if s.starts_with('.') || s.starts_with("-.") {
                     return Err(Resp3Error::InvalidProtocol("invalid double format"));
                 }
                 let val = s

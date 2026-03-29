@@ -1,6 +1,8 @@
 use testcontainers::GenericImage;
 use testcontainers::runners::AsyncRunner;
 use tiny_resp3::{AggregateIter, Value, encode};
+#[cfg(feature = "alloc")]
+use tiny_resp3::{BumpArena, Tree, decode_tree};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -268,5 +270,141 @@ async fn test_redis_push_type() {
             );
         }
         _ => panic!("Expected Push from SUBSCRIBE, got {:?}", response),
+    }
+}
+
+#[tokio::test]
+async fn test_redis_nested_lua_manual() {
+    let (_node, port) = start_redis().await;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", port))
+        .await
+        .unwrap();
+
+    // Switch to RESP3
+    stream
+        .write_all(b"*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n")
+        .await
+        .unwrap();
+    let mut read_buf = [0u8; 4096];
+    let _ = stream.read(&mut read_buf).await.unwrap();
+
+    // EVAL "return {1, {2, 3}}" 0
+    // Returns [1, [2, 3]]
+    let mut cmd = Vec::new();
+    struct VecWrite<'a>(&'a mut Vec<u8>);
+    impl tiny_resp3::Write for VecWrite<'_> {
+        type Error = std::io::Error;
+        fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
+            self.0.extend_from_slice(buf);
+            Ok(())
+        }
+    }
+    let mut w = VecWrite(&mut cmd);
+    encode(&Value::Array { tail: b"", len: 3 }, &mut w).unwrap();
+    encode(&Value::BulkString(b"EVAL"), &mut w).unwrap();
+    encode(&Value::BulkString(b"return {1, {2, 3}}"), &mut w).unwrap();
+    encode(&Value::BulkString(b"0"), &mut w).unwrap();
+
+    stream.write_all(&cmd).await.unwrap();
+
+    let n = stream.read(&mut read_buf).await.unwrap();
+    let (response, _) = Value::decode(&read_buf[..n]).unwrap().complete().unwrap();
+
+    match response {
+        Value::Array { len, tail } => {
+            assert_eq!(len, 2);
+            let mut iter = AggregateIter::new(tail, len);
+            assert_eq!(iter.next().unwrap().unwrap(), Value::Integer(1));
+
+            let inner = iter.next().unwrap().unwrap();
+            match inner {
+                Value::Array {
+                    len: i_len,
+                    tail: i_tail,
+                } => {
+                    assert_eq!(i_len, 2);
+                    let mut i_iter = AggregateIter::new(i_tail, i_len);
+                    assert_eq!(i_iter.next().unwrap().unwrap(), Value::Integer(2));
+                    assert_eq!(i_iter.next().unwrap().unwrap(), Value::Integer(3));
+                }
+                _ => panic!("Expected inner array, got {:?}", inner),
+            }
+        }
+        _ => panic!("Expected Array from EVAL, got {:?}", response),
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[tokio::test]
+async fn test_redis_deeply_nested_tree() {
+    let (_node, port) = start_redis().await;
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", port))
+        .await
+        .unwrap();
+
+    // Switch to RESP3
+    stream
+        .write_all(b"*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n")
+        .await
+        .unwrap();
+    let mut read_buf = [0u8; 4096];
+    let _ = stream.read(&mut read_buf).await.unwrap();
+
+    // EVAL "return {1, {2, {3, {4, 5}, 6}, 7}, 8}" 0
+    let script = b"return {1, {2, {3, {4, 5}, 6}, 7}, 8}";
+    let mut cmd = Vec::new();
+    struct VecWrite<'a>(&'a mut Vec<u8>);
+    impl tiny_resp3::Write for VecWrite<'_> {
+        type Error = std::io::Error;
+        fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
+            self.0.extend_from_slice(buf);
+            Ok(())
+        }
+    }
+    let mut w = VecWrite(&mut cmd);
+    encode(&Value::Array { tail: b"", len: 3 }, &mut w).unwrap();
+    encode(&Value::BulkString(b"EVAL"), &mut w).unwrap();
+    encode(&Value::BulkString(script), &mut w).unwrap();
+    encode(&Value::BulkString(b"0"), &mut w).unwrap();
+
+    stream.write_all(&cmd).await.unwrap();
+
+    let n = stream.read(&mut read_buf).await.unwrap();
+
+    let mut arena_buf = [0u8; 4096];
+    let mut arena = BumpArena::new(&mut arena_buf);
+    let (tree, _) = decode_tree(&read_buf[..n], &mut arena, 16)
+        .unwrap()
+        .complete()
+        .unwrap();
+
+    // Verify structure: [1, [2, [3, [4, 5], 6], 7], 8]
+    if let Tree::Array(outer) = tree {
+        assert_eq!(outer.len(), 3);
+        assert!(matches!(outer[0], Tree::Leaf(Value::Integer(1))));
+        if let Tree::Array(l2) = &outer[1] {
+            assert_eq!(l2.len(), 3);
+            assert!(matches!(l2[0], Tree::Leaf(Value::Integer(2))));
+            if let Tree::Array(l3) = &l2[1] {
+                assert_eq!(l3.len(), 3);
+                assert!(matches!(l3[0], Tree::Leaf(Value::Integer(3))));
+                if let Tree::Array(l4) = &l3[1] {
+                    assert_eq!(l4.len(), 2);
+                    assert!(matches!(l4[0], Tree::Leaf(Value::Integer(4))));
+                    assert!(matches!(l4[1], Tree::Leaf(Value::Integer(5))));
+                } else {
+                    panic!("expected l4 array");
+                }
+                assert!(matches!(l3[2], Tree::Leaf(Value::Integer(6))));
+            } else {
+                panic!("expected l3 array");
+            }
+            assert!(matches!(l2[2], Tree::Leaf(Value::Integer(7))));
+        } else {
+            panic!("expected l2 array");
+        }
+        assert!(matches!(outer[2], Tree::Leaf(Value::Integer(8))));
+    } else {
+        panic!("Expected outer Array, got {:?}", tree);
     }
 }

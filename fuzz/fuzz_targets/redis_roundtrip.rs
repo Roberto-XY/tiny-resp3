@@ -7,8 +7,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
-use testcontainers::runners::AsyncRunner;
 use testcontainers::GenericImage;
+use testcontainers::runners::AsyncRunner;
 use tiny_resp3::Frame;
 use tiny_resp3::types::Value;
 use tiny_resp3_fuzz::OwnedValue;
