@@ -11,6 +11,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 tiny-resp3 = { path = "..", features = ["std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "io-util", "time"] }
+testcontainers = "0.27.2"
 
 [lib]
 path = "src/lib.rs"
@@ -42,5 +44,11 @@ doc = false
 [[bin]]
 name = "tree_roundtrip"
 path = "fuzz_targets/tree_roundtrip.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "redis_roundtrip"
+path = "fuzz_targets/redis_roundtrip.rs"
 test = false
 doc = false
