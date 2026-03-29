@@ -216,8 +216,10 @@ impl OwnedValue {
             Self::StreamedString => out.extend_from_slice(b"$?\r\n"),
             Self::Chunk(d) => {
                 out.extend_from_slice(format!(";{}\r\n", d.len()).as_bytes());
-                out.extend_from_slice(d);
-                out.extend_from_slice(b"\r\n");
+                if !d.is_empty() {
+                    out.extend_from_slice(d);
+                    out.extend_from_slice(b"\r\n");
+                }
             }
             Self::EndOfStream => out.extend_from_slice(b".\r\n"),
             Self::StreamedArray => out.extend_from_slice(b"*?\r\n"),

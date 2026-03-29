@@ -2,6 +2,7 @@
 
 pub mod encode;
 pub mod error;
+pub mod parser;
 pub mod types;
 
 #[cfg(feature = "alloc")]
@@ -11,6 +12,7 @@ pub mod arena;
 pub mod tree;
 
 pub use encode::{Write, encode};
+pub use parser::{Parser, Token};
 pub use types::{AggregateIter, Frame, Value};
 
 #[cfg(feature = "alloc")]

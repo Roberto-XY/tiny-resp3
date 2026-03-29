@@ -166,8 +166,11 @@ pub fn encode<W: Write>(value: &Value<'_>, w: &mut W) -> Result<(), W::Error> {
             w.write_all(b";")?;
             write_usize(data.len(), w)?;
             w.write_all(b"\r\n")?;
-            w.write_all(data)?;
-            w.write_all(b"\r\n")
+            if !data.is_empty() {
+                w.write_all(data)?;
+                w.write_all(b"\r\n")?;
+            }
+            Ok(())
         }
         Value::EndOfStream => w.write_all(b".\r\n"),
         Value::StreamedArray => w.write_all(b"*?\r\n"),
