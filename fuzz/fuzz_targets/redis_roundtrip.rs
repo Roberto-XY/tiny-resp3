@@ -9,9 +9,7 @@ use std::time::Duration;
 use libfuzzer_sys::fuzz_target;
 use testcontainers::GenericImage;
 use testcontainers::runners::AsyncRunner;
-use tiny_resp3::Frame;
-use tiny_resp3::types::Value;
-use tiny_resp3_fuzz::OwnedValue;
+use tiny_resp3_fuzz::{full_consumed, reencode, OwnedValue};
 
 // ─── Static container state ───────────────────────────────────────────────────
 
@@ -30,18 +28,6 @@ struct ConnState {
 
 thread_local! {
     static CONN: RefCell<Option<ConnState>> = const { RefCell::new(None) };
-}
-
-// ─── VecWriter ────────────────────────────────────────────────────────────────
-
-struct VecWriter(Vec<u8>);
-
-impl tiny_resp3::Write for VecWriter {
-    type Error = core::convert::Infallible;
-    fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
-        self.0.extend_from_slice(buf);
-        Ok(())
-    }
 }
 
 // ─── Lazy container startup ───────────────────────────────────────────────────
@@ -91,24 +77,7 @@ const MAX_RESPONSE_LEN: usize = 64 * 1024;
 fn read_full_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<usize> {
     let mut tmp = [0u8; 4096];
     loop {
-        // Decode inside a block so the borrow on `buf` ends before we extend it.
-        let outcome: Result<Option<usize>, _> = {
-            match Value::decode(buf.as_slice()) {
-                Ok(Frame::Complete(_, consumed)) => Ok(Some(consumed)),
-                Ok(Frame::Incomplete) => Ok(None),
-                Err(e) => {
-                    // Real Redis must never send malformed RESP3.  If our decoder
-                    // rejects a genuine Redis response that is a decoder bug —
-                    // surface it as a panic so libfuzzer captures the artifact.
-                    panic!(
-                        "Value::decode returned an error on a real Redis response: {e:?}\n\
-                         raw bytes: {buf:?}"
-                    );
-                }
-            }
-        };
-
-        match outcome {
+        match full_consumed(buf.as_slice()) {
             Ok(Some(consumed)) => return Ok(consumed),
             Ok(None) => {
                 if buf.len() >= MAX_RESPONSE_LEN {
@@ -126,40 +95,15 @@ fn read_full_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<usiz
                 }
                 buf.extend_from_slice(&tmp[..n]);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // Real Redis must never send malformed RESP3.
+                panic!(
+                    "full_consumed returned an error on a real Redis response: {e:?}\n\
+                     raw bytes: {buf:?}"
+                );
+            }
         }
     }
-}
-
-// ─── Round-trip re-encoder (mirrors roundtrip.rs) ────────────────────────────
-
-fn reencode(buf: &[u8], out: &mut Vec<u8>) -> usize {
-    let (v, header_consumed) = Value::decode(buf)
-        .expect("reencode: decode failed")
-        .complete()
-        .expect("reencode: expected Complete, got Incomplete");
-
-    let mut w = VecWriter(std::mem::take(out));
-    tiny_resp3::encode(&v, &mut w).unwrap();
-    *out = w.0;
-
-    let (tail, child_count): (&[u8], usize) = match &v {
-        Value::Array { tail, len } => (tail, *len),
-        Value::Set { tail, len } => (tail, *len),
-        Value::Push { tail, len } => (tail, *len),
-        Value::Map { tail, len } => (tail, len * 2),
-        Value::Attribute { tail, len } => (tail, len * 2 + 1),
-        _ => return header_consumed,
-    };
-
-    let mut children_buf: &[u8] = tail;
-    let mut children_total = 0usize;
-    for _ in 0..child_count {
-        let child_consumed = reencode(children_buf, out);
-        children_buf = &children_buf[child_consumed..];
-        children_total += child_consumed;
-    }
-    header_consumed + children_total
 }
 
 // ─── Fuzz target ──────────────────────────────────────────────────────────────
@@ -171,6 +115,16 @@ const KNOWN_GOOD: &[&[u8]] = &[
     b"*1\r\n$4\r\nPING\r\n",
     b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n",
     b"*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n",
+    // Set operations (Set type in RESP3)
+    b"*3\r\n$4\r\nSADD\r\n$5\r\nmyset\r\n$1\r\n1\r\n",
+    b"*2\r\n$8\r\nSMEMBERS\r\n$5\r\nmyset\r\n",
+    // Hash operations (Map type in RESP3)
+    b"*4\r\n$4\r\nHSET\r\n$6\r\nmyhash\r\n$2\r\nk1\r\n$2\r\nv1\r\n",
+    b"*2\r\n$7\r\nHGETALL\r\n$6\r\nmyhash\r\n",
+    // ECHO of a nested structure (Array of Integers)
+    b"*2\r\n$4\r\nECHO\r\n*2\r\n:1\r\n:2\r\n",
+    // HELLO 3 to get a Map response with attributes
+    b"*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n",
 ];
 
 fuzz_target!(|owned: OwnedValue| {
@@ -193,9 +147,14 @@ fuzz_target!(|owned: OwnedValue| {
         // ── Phase 1: pipeline all writes before reading any response ──────────
         // Send the fuzz input first, then the known-good commands.  Redis
         // processes commands in order, so we collect all responses in order too.
-        let cmds: &[&[u8]] = &[&fuzz_bytes, KNOWN_GOOD[0], KNOWN_GOOD[1], KNOWN_GOOD[2]];
         let mut sent = 0usize;
-        for cmd in cmds {
+        if state.stream.write_all(&fuzz_bytes).is_err() {
+            *guard = None;
+            return;
+        }
+        sent += 1;
+
+        for cmd in KNOWN_GOOD {
             if state.stream.write_all(cmd).is_err() {
                 *guard = None;
                 return;

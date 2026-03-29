@@ -2,59 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use tiny_resp3::types::Value;
-use tiny_resp3_fuzz::OwnedValue;
-
-// ---------------------------------------------------------------------------
-// VecWriter: a Write impl that appends to a Vec<u8>.
-// ---------------------------------------------------------------------------
-
-struct VecWriter(Vec<u8>);
-
-impl tiny_resp3::Write for VecWriter {
-    type Error = core::convert::Infallible;
-
-    fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
-        self.0.extend_from_slice(buf);
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// reencode: decode one frame from `buf`, re-encode it to `out`, and return
-// the total number of bytes consumed from `buf` (header + all children for
-// aggregates). This recursive design correctly advances past entire subtrees,
-// not just aggregate headers.
-// ---------------------------------------------------------------------------
-
-fn reencode(buf: &[u8], out: &mut Vec<u8>) -> usize {
-    let (v, header_consumed) = Value::decode(buf)
-        .expect("reencode: decode failed")
-        .complete()
-        .expect("reencode: expected Complete, got Incomplete");
-
-    let mut w = VecWriter(std::mem::take(out));
-    tiny_resp3::encode(&v, &mut w).unwrap();
-    *out = w.0;
-
-    let (tail, child_count): (&[u8], usize) = match &v {
-        Value::Array { tail, len } => (tail, *len),
-        Value::Set { tail, len } => (tail, *len),
-        Value::Push { tail, len } => (tail, *len),
-        Value::Map { tail, len } => (tail, len * 2),
-        Value::Attribute { tail, len } => (tail, len * 2 + 1),
-        _ => return header_consumed,
-    };
-
-    let mut children_buf: &[u8] = tail;
-    let mut children_total = 0usize;
-    for _ in 0..child_count {
-        let child_consumed = reencode(children_buf, out);
-        children_buf = &children_buf[child_consumed..];
-        children_total += child_consumed;
-    }
-
-    header_consumed + children_total
-}
+use tiny_resp3_fuzz::{reencode, OwnedValue};
 
 // ---------------------------------------------------------------------------
 // Fuzz target

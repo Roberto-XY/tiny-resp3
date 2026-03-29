@@ -55,6 +55,150 @@ impl std::fmt::Debug for OwnedBigNumber {
 }
 
 // ---------------------------------------------------------------------------
+// VecWriter: a Write impl that appends to a Vec<u8>.
+// ---------------------------------------------------------------------------
+
+pub struct VecWriter(pub Vec<u8>);
+
+impl tiny_resp3::Write for VecWriter {
+    type Error = core::convert::Infallible;
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
+        self.0.extend_from_slice(buf);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame utilities
+// ---------------------------------------------------------------------------
+
+use tiny_resp3::types::{Frame, Value};
+
+/// Recursively calculates the total number of bytes consumed by a complete
+/// RESP3 frame (including all children for aggregate types). Returns
+/// `Ok(Some(n))` if the frame is complete, `Ok(None)` if incomplete.
+pub fn full_consumed(buf: &[u8]) -> Result<Option<usize>, tiny_resp3::error::Resp3Error> {
+    let (v, header_consumed) = match Value::decode(buf)? {
+        Frame::Complete(v, n) => (v, n),
+        Frame::Incomplete => return Ok(None),
+    };
+
+    let (tail, child_count): (&[u8], usize) = match &v {
+        Value::Array { tail, len } => (tail, *len),
+        Value::Set { tail, len } => (tail, *len),
+        Value::Push { tail, len } => (tail, *len),
+        Value::Map { tail, len } => (tail, len * 2),
+        Value::Attribute { tail, len } => (tail, len * 2 + 1),
+        _ => return Ok(Some(header_consumed)),
+    };
+
+    let mut children_buf = tail;
+    let mut children_total = 0;
+    for _ in 0..child_count {
+        match full_consumed(children_buf)? {
+            Some(n) => {
+                children_buf = &children_buf[n..];
+                children_total += n;
+            }
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(header_consumed + children_total))
+}
+
+/// Decode one frame from `buf`, re-encode it to `out`, and return
+/// the total number of bytes consumed from `buf` (header + all children for
+/// aggregates). This recursive design correctly advances past entire subtrees.
+pub fn reencode(buf: &[u8], out: &mut Vec<u8>) -> usize {
+    let (v, header_consumed) = Value::decode(buf)
+        .expect("reencode: decode failed")
+        .complete()
+        .expect("reencode: expected Complete, got Incomplete");
+
+    let mut w = VecWriter(std::mem::take(out));
+    tiny_resp3::encode(&v, &mut w).unwrap();
+    *out = w.0;
+
+    let (tail, child_count): (&[u8], usize) = match &v {
+        Value::Array { tail, len } => (tail, *len),
+        Value::Set { tail, len } => (tail, *len),
+        Value::Push { tail, len } => (tail, *len),
+        Value::Map { tail, len } => (tail, len * 2),
+        Value::Attribute { tail, len } => (tail, len * 2 + 1),
+        _ => return header_consumed,
+    };
+
+    let mut children_buf: &[u8] = tail;
+    let mut children_total = 0usize;
+    for _ in 0..child_count {
+        let child_consumed = reencode(children_buf, out);
+        children_buf = &children_buf[child_consumed..];
+        children_total += child_consumed;
+    }
+    header_consumed + children_total
+}
+
+use tiny_resp3::Tree;
+
+/// Recursively convert a materialized Tree back into an OwnedValue.
+pub fn tree_to_owned(tree: &Tree<'_, '_>) -> OwnedValue {
+    match tree {
+        Tree::Leaf(v) => match v {
+            tiny_resp3::types::Value::SimpleString(s) => OwnedValue::SimpleString(s.to_vec()),
+            tiny_resp3::types::Value::SimpleError(s) => OwnedValue::SimpleError(s.to_vec()),
+            tiny_resp3::types::Value::Integer(n) => OwnedValue::Integer(*n),
+            tiny_resp3::types::Value::BulkString(d) => OwnedValue::BulkString(d.to_vec()),
+            tiny_resp3::types::Value::Null => OwnedValue::Null,
+            tiny_resp3::types::Value::Boolean(b) => OwnedValue::Boolean(*b),
+            tiny_resp3::types::Value::Double(d) => {
+                if d.is_infinite() {
+                    if d.is_sign_positive() {
+                        OwnedValue::Double(crate::OwnedDouble::PosInf)
+                    } else {
+                        OwnedValue::Double(crate::OwnedDouble::NegInf)
+                    }
+                } else {
+                    OwnedValue::Double(crate::OwnedDouble::Whole(*d as i32))
+                }
+            }
+            tiny_resp3::types::Value::BigNumber(n) => {
+                OwnedValue::BigNumber(crate::OwnedBigNumber(n.to_vec()))
+            }
+            tiny_resp3::types::Value::BulkError(d) => OwnedValue::BulkError(d.to_vec()),
+            tiny_resp3::types::Value::VerbatimString { encoding, data } => {
+                OwnedValue::VerbatimString {
+                    encoding: **encoding,
+                    data: data.to_vec(),
+                }
+            }
+            tiny_resp3::types::Value::StreamedString => OwnedValue::StreamedString,
+            tiny_resp3::types::Value::Chunk(d) => OwnedValue::Chunk(d.to_vec()),
+            tiny_resp3::types::Value::EndOfStream => OwnedValue::EndOfStream,
+            tiny_resp3::types::Value::StreamedArray => OwnedValue::StreamedArray,
+            tiny_resp3::types::Value::StreamedMap => OwnedValue::StreamedMap,
+            tiny_resp3::types::Value::StreamedSet => OwnedValue::StreamedSet,
+            _ => unreachable!("Value::decode should not return other variants in this context"),
+        },
+        Tree::Array(children) => OwnedValue::Array(children.iter().map(tree_to_owned).collect()),
+        Tree::Set(children) => OwnedValue::Set(children.iter().map(tree_to_owned).collect()),
+        Tree::Push(children) => OwnedValue::Push(children.iter().map(tree_to_owned).collect()),
+        Tree::Map(pairs) => OwnedValue::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| (tree_to_owned(k), tree_to_owned(v)))
+                .collect(),
+        ),
+        Tree::Attribute { attribs, inner } => OwnedValue::Attribute {
+            attribs: attribs
+                .iter()
+                .map(|(k, v)| (tree_to_owned(k), tree_to_owned(v)))
+                .collect(),
+            inner: Box::new(tree_to_owned(inner)),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helper: remove \r and \n from bytes (needed for SimpleString / SimpleError,
 // which are terminated by the first CRLF in the stream).
 // ---------------------------------------------------------------------------

@@ -1,70 +1,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tiny_resp3::{BumpArena, Frame, Tree, decode_tree, error::Resp3Error};
-use tiny_resp3_fuzz::OwnedValue;
-
-// ---------------------------------------------------------------------------
-// tree_to_owned: Recursively convert a materialized Tree back into an
-// OwnedValue so we can use its to_bytes() for comparison.
-// ---------------------------------------------------------------------------
-
-fn tree_to_owned(tree: &Tree<'_, '_>) -> OwnedValue {
-    match tree {
-        Tree::Leaf(v) => match v {
-            tiny_resp3::types::Value::SimpleString(s) => OwnedValue::SimpleString(s.to_vec()),
-            tiny_resp3::types::Value::SimpleError(s) => OwnedValue::SimpleError(s.to_vec()),
-            tiny_resp3::types::Value::Integer(n) => OwnedValue::Integer(*n),
-            tiny_resp3::types::Value::BulkString(d) => OwnedValue::BulkString(d.to_vec()),
-            tiny_resp3::types::Value::Null => OwnedValue::Null,
-            tiny_resp3::types::Value::Boolean(b) => OwnedValue::Boolean(*b),
-            tiny_resp3::types::Value::Double(d) => {
-                if d.is_infinite() {
-                    if d.is_sign_positive() {
-                        OwnedValue::Double(tiny_resp3_fuzz::OwnedDouble::PosInf)
-                    } else {
-                        OwnedValue::Double(tiny_resp3_fuzz::OwnedDouble::NegInf)
-                    }
-                } else {
-                    OwnedValue::Double(tiny_resp3_fuzz::OwnedDouble::Whole(*d as i32))
-                }
-            }
-            tiny_resp3::types::Value::BigNumber(n) => {
-                OwnedValue::BigNumber(tiny_resp3_fuzz::OwnedBigNumber(n.to_vec()))
-            }
-            tiny_resp3::types::Value::BulkError(d) => OwnedValue::BulkError(d.to_vec()),
-            tiny_resp3::types::Value::VerbatimString { encoding, data } => {
-                OwnedValue::VerbatimString {
-                    encoding: **encoding,
-                    data: data.to_vec(),
-                }
-            }
-            tiny_resp3::types::Value::StreamedString => OwnedValue::StreamedString,
-            tiny_resp3::types::Value::Chunk(d) => OwnedValue::Chunk(d.to_vec()),
-            tiny_resp3::types::Value::EndOfStream => OwnedValue::EndOfStream,
-            tiny_resp3::types::Value::StreamedArray => OwnedValue::StreamedArray,
-            tiny_resp3::types::Value::StreamedMap => OwnedValue::StreamedMap,
-            tiny_resp3::types::Value::StreamedSet => OwnedValue::StreamedSet,
-            _ => unreachable!("Value::decode should not return other variants in this context"),
-        },
-        Tree::Array(children) => OwnedValue::Array(children.iter().map(tree_to_owned).collect()),
-        Tree::Set(children) => OwnedValue::Set(children.iter().map(tree_to_owned).collect()),
-        Tree::Push(children) => OwnedValue::Push(children.iter().map(tree_to_owned).collect()),
-        Tree::Map(pairs) => OwnedValue::Map(
-            pairs
-                .iter()
-                .map(|(k, v)| (tree_to_owned(k), tree_to_owned(v)))
-                .collect(),
-        ),
-        Tree::Attribute { attribs, inner } => OwnedValue::Attribute {
-            attribs: attribs
-                .iter()
-                .map(|(k, v)| (tree_to_owned(k), tree_to_owned(v)))
-                .collect(),
-            inner: Box::new(tree_to_owned(inner)),
-        },
-    }
-}
+use tiny_resp3::{BumpArena, Frame, decode_tree, error::Resp3Error};
+use tiny_resp3_fuzz::{tree_to_owned, OwnedValue};
 
 // ---------------------------------------------------------------------------
 // Fuzz target
