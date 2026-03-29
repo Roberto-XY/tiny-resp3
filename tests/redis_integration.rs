@@ -223,9 +223,10 @@ async fn test_redis_set_type() {
         Value::Set { len, tail } => {
             assert_eq!(len, 2);
             let mut iter = AggregateIter::new(tail, len);
-            let mut members = Vec::new();
-            members.push(iter.next().unwrap().unwrap());
-            members.push(iter.next().unwrap().unwrap());
+            let members = [
+                iter.next().unwrap().unwrap(),
+                iter.next().unwrap().unwrap(),
+            ];
             assert!(members.contains(&Value::BulkString(b"val1")));
             assert!(members.contains(&Value::BulkString(b"val2")));
         }

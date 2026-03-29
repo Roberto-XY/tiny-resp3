@@ -51,7 +51,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Yield the next [`Token`] from the stream.
-    pub fn next(&mut self) -> Result<Frame<Token<'a>>, Resp3Error> {
+    pub fn next_token(&mut self) -> Result<Frame<Token<'a>>, Resp3Error> {
         let src = self.remaining();
         if src.is_empty() {
             return Ok(Frame::Incomplete);
@@ -327,9 +327,9 @@ mod tests {
     fn test_parser_basic() {
         let src = b":1\r\n+OK\r\n";
         let mut p = Parser::new(src);
-        assert_eq!(p.next().unwrap(), Frame::Complete(Token::Integer(1), 4));
+        assert_eq!(p.next_token().unwrap(), Frame::Complete(Token::Integer(1), 4));
         assert_eq!(
-            p.next().unwrap(),
+            p.next_token().unwrap(),
             Frame::Complete(Token::SimpleString(b"OK"), 5)
         );
     }
@@ -339,16 +339,16 @@ mod tests {
         let src = b"|1\r\n+a\r\n*2\r\n:1\r\n:2\r\n";
         let mut p = Parser::new(src);
         assert_eq!(
-            p.next().unwrap(),
+            p.next_token().unwrap(),
             Frame::Complete(Token::AttributeStart(1), 4)
         );
         assert_eq!(
-            p.next().unwrap(),
+            p.next_token().unwrap(),
             Frame::Complete(Token::SimpleString(b"a"), 4)
         );
-        assert_eq!(p.next().unwrap(), Frame::Complete(Token::ArrayStart(2), 4));
-        assert_eq!(p.next().unwrap(), Frame::Complete(Token::Integer(1), 4));
-        assert_eq!(p.next().unwrap(), Frame::Complete(Token::Integer(2), 4));
+        assert_eq!(p.next_token().unwrap(), Frame::Complete(Token::ArrayStart(2), 4));
+        assert_eq!(p.next_token().unwrap(), Frame::Complete(Token::Integer(1), 4));
+        assert_eq!(p.next_token().unwrap(), Frame::Complete(Token::Integer(2), 4));
     }
 
     #[test]
@@ -357,7 +357,7 @@ mod tests {
         let src = b":-9223372036854775808\r\n";
         let mut p = Parser::new(src);
         assert_eq!(
-            p.next().unwrap(),
+            p.next_token().unwrap(),
             Frame::Complete(Token::Integer(i64::MIN), 23)
         );
 
@@ -366,7 +366,7 @@ mod tests {
         let src = b"$18446744073709551610\r\n";
         let mut p = Parser::new(src);
         assert!(matches!(
-            p.next(),
+            p.next_token(),
             Err(Resp3Error::InvalidProtocol("bulk length overflow"))
         ));
 
@@ -375,7 +375,7 @@ mod tests {
         let src = b"=-1\r\n";
         let mut p = Parser::new(src);
         assert!(matches!(
-            p.next(),
+            p.next_token(),
             Err(Resp3Error::InvalidProtocol(
                 "verbatim string cannot be null or streamed"
             ))
@@ -384,6 +384,6 @@ mod tests {
         // 4. Streamed terminator ;0\r\n
         let src = b";0\r\n";
         let mut p = Parser::new(src);
-        assert_eq!(p.next().unwrap(), Frame::Complete(Token::Chunk(&[]), 4));
+        assert_eq!(p.next_token().unwrap(), Frame::Complete(Token::Chunk(&[]), 4));
     }
 }

@@ -47,7 +47,7 @@ fn decode_tree_inner<'src, 'bump>(
     depth: usize,
     max_depth: usize,
 ) -> Result<Tree<'src, 'bump>, Resp3Error> {
-    let token = parser.next()?.complete().ok_or(Resp3Error::Incomplete)?.0;
+    let token = parser.next_token()?.complete().ok_or(Resp3Error::Incomplete)?.0;
 
     match token {
         Token::ArrayStart(len) => {

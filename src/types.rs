@@ -81,7 +81,7 @@ impl<'a> Value<'a> {
     /// Low-level decode: returns `Err(Resp3Error::Incomplete)` instead of `Frame`.
     pub(crate) fn decode_raw(src: &'a [u8]) -> Result<(Self, usize), Resp3Error> {
         let mut p = Parser::new(src);
-        let token = match p.next()? {
+        let token = match p.next_token()? {
             Frame::Complete(t, _) => t,
             Frame::Incomplete => return Err(Resp3Error::Incomplete),
         };
