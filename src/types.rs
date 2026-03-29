@@ -40,11 +40,26 @@ pub enum Value<'a> {
         encoding: &'a [u8; 3],
         data: &'a [u8],
     },
-    Array { tail: &'a [u8], len: usize },
-    Map { tail: &'a [u8], len: usize },
-    Set { tail: &'a [u8], len: usize },
-    Attribute { tail: &'a [u8], len: usize },
-    Push { tail: &'a [u8], len: usize },
+    Array {
+        tail: &'a [u8],
+        len: usize,
+    },
+    Map {
+        tail: &'a [u8],
+        len: usize,
+    },
+    Set {
+        tail: &'a [u8],
+        len: usize,
+    },
+    Attribute {
+        tail: &'a [u8],
+        len: usize,
+    },
+    Push {
+        tail: &'a [u8],
+        len: usize,
+    },
     StreamedString,
     Chunk(&'a [u8]),
     EndOfStream,
@@ -82,11 +97,26 @@ impl<'a> Value<'a> {
             Token::BigNumber(b) => Value::BigNumber(b),
             Token::BulkError(b) => Value::BulkError(b),
             Token::VerbatimString { encoding, data } => Value::VerbatimString { encoding, data },
-            Token::ArrayStart(len) => Value::Array { tail: p.remaining(), len },
-            Token::MapStart(len) => Value::Map { tail: p.remaining(), len },
-            Token::SetStart(len) => Value::Set { tail: p.remaining(), len },
-            Token::AttributeStart(len) => Value::Attribute { tail: p.remaining(), len },
-            Token::PushStart(len) => Value::Push { tail: p.remaining(), len },
+            Token::ArrayStart(len) => Value::Array {
+                tail: p.remaining(),
+                len,
+            },
+            Token::MapStart(len) => Value::Map {
+                tail: p.remaining(),
+                len,
+            },
+            Token::SetStart(len) => Value::Set {
+                tail: p.remaining(),
+                len,
+            },
+            Token::AttributeStart(len) => Value::Attribute {
+                tail: p.remaining(),
+                len,
+            },
+            Token::PushStart(len) => Value::Push {
+                tail: p.remaining(),
+                len,
+            },
             Token::StreamedStringStart => Value::StreamedString,
             Token::Chunk(b) => Value::Chunk(b),
             Token::EndOfStream => Value::EndOfStream,
@@ -107,7 +137,10 @@ pub struct AggregateIter<'a> {
 
 impl<'a> AggregateIter<'a> {
     pub fn new(tail: &'a [u8], count: usize) -> Self {
-        Self { buf: tail, remaining: count }
+        Self {
+            buf: tail,
+            remaining: count,
+        }
     }
 }
 
@@ -115,7 +148,9 @@ impl<'a> Iterator for AggregateIter<'a> {
     type Item = Result<Value<'a>, Resp3Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 { return None; }
+        if self.remaining == 0 {
+            return None;
+        }
         match Value::decode_raw(self.buf) {
             Err(e) => Some(Err(e)),
             Ok((value, consumed)) => {
