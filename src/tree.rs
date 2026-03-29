@@ -643,4 +643,12 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn test_tree_is_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<Tree<'static, 'static>>();
+        assert_sync::<Tree<'static, 'static>>();
+    }
 }

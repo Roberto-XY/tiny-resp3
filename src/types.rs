@@ -1132,4 +1132,13 @@ mod tests {
 
         assert_eq!(offset, input.len());
     }
+
+    #[test]
+    fn test_value_is_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+
+        assert_send::<Value<'static>>();
+        assert_sync::<Value<'static>>();
+    }
 }
