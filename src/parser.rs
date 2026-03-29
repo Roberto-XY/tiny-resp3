@@ -327,7 +327,10 @@ mod tests {
     fn test_parser_basic() {
         let src = b":1\r\n+OK\r\n";
         let mut p = Parser::new(src);
-        assert_eq!(p.next_token().unwrap(), Frame::Complete(Token::Integer(1), 4));
+        assert_eq!(
+            p.next_token().unwrap(),
+            Frame::Complete(Token::Integer(1), 4)
+        );
         assert_eq!(
             p.next_token().unwrap(),
             Frame::Complete(Token::SimpleString(b"OK"), 5)
@@ -346,9 +349,18 @@ mod tests {
             p.next_token().unwrap(),
             Frame::Complete(Token::SimpleString(b"a"), 4)
         );
-        assert_eq!(p.next_token().unwrap(), Frame::Complete(Token::ArrayStart(2), 4));
-        assert_eq!(p.next_token().unwrap(), Frame::Complete(Token::Integer(1), 4));
-        assert_eq!(p.next_token().unwrap(), Frame::Complete(Token::Integer(2), 4));
+        assert_eq!(
+            p.next_token().unwrap(),
+            Frame::Complete(Token::ArrayStart(2), 4)
+        );
+        assert_eq!(
+            p.next_token().unwrap(),
+            Frame::Complete(Token::Integer(1), 4)
+        );
+        assert_eq!(
+            p.next_token().unwrap(),
+            Frame::Complete(Token::Integer(2), 4)
+        );
     }
 
     #[test]
@@ -384,6 +396,9 @@ mod tests {
         // 4. Streamed terminator ;0\r\n
         let src = b";0\r\n";
         let mut p = Parser::new(src);
-        assert_eq!(p.next_token().unwrap(), Frame::Complete(Token::Chunk(&[]), 4));
+        assert_eq!(
+            p.next_token().unwrap(),
+            Frame::Complete(Token::Chunk(&[]), 4)
+        );
     }
 }
